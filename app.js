@@ -49,12 +49,20 @@ const TRACK = ['pending', 'accepted', 'handed_over', 'out_for_delivery', 'delive
 const TRACK_LABEL = ['اتحجز', 'اتقبل', 'في الهب', 'في الطريق', 'اتسلم'];
 
 const HOLDS_SLOT = ['pending', 'accepted', 'handed_over', 'out_for_delivery', 'delivered', 'returned'];
-// الاستلام في الهب (accepted ← handed_over) بيتعمل بمحضر استلام بس
+// الاستلام في الهب (accepted ← handed_over) بمحضر استلام، والخروج للتوزيع (handed_over ← out_for_delivery) بمحضر خروج مندوب
 const CARRIER_NEXT = {
   pending: ['accepted', 'rejected'],
-  handed_over: ['out_for_delivery'],
   out_for_delivery: ['delivered', 'returned']
 };
+const RECORD_TITLE = {
+  receive: 'محضر استلام شحنات',
+  return: 'محضر تسليم مرتجعات',
+  dispatch: 'محضر تسليم طرود لمندوب التوزيع',
+  settle: 'محضر تسوية عهدة مندوب'
+};
+const RECORD_PREFIX = { receive: 'RC', return: 'RT', dispatch: 'DS', settle: 'ST' };
+const isCash = (b) => Number(b.cod) > 0 && b.payMethod === 'cash';
+const isNonCash = (b) => Number(b.cod) > 0 && b.payMethod !== 'cash';
 
 const STORE_KEY = 'fitariak_v2';
 const SESSION_KEY = 'fitariak_session';
@@ -190,12 +198,20 @@ function seed() {
   addB('off_1', 'mer_b', 'هبة سامي', 'مصر الجديدة', 'pending', 280, 'cash');
   addB('off_2', 'mer_b', 'ريم خالد', 'الدقي', 'accepted', 410, 'wallet');
   addB('off_5', 'mer_b', 'نورا حسن', 'العبور', 'pending', 190, 'card');
+  c1.couriers = [{ id: 'cr_1', name: 'سيد أحمد', phone: '01055500011', nid: '' }, { id: 'cr_2', name: 'محمود فتحي', phone: '01055500012', nid: '' }];
+  c2.couriers = [{ id: 'cr_3', name: 'حسن علي', phone: '01055500021', nid: '' }];
+  c3.couriers = [{ id: 'cr_4', name: 'عمرو خالد', phone: '01055500031', nid: '' }];
   return { settings: { commission: 12 }, carriers: [c1, c2, c3], merchants: [m1, m2], offers, bookings, records: [] };
+}
+function migrate(db) {
+  db.records = db.records || [];
+  db.carriers.forEach((c) => { c.couriers = c.couriers || []; });
+  return db;
 }
 
 let DB = load();
 function load() {
-  try { const raw = localStorage.getItem(STORE_KEY); if (raw) return JSON.parse(raw); } catch (e) { /* ignore */ }
+  try { const raw = localStorage.getItem(STORE_KEY); if (raw) return migrate(JSON.parse(raw)); } catch (e) { /* ignore */ }
   const s = seed();
   try { localStorage.setItem(STORE_KEY, JSON.stringify(s)); } catch (e) { /* ignore */ }
   return s;
@@ -209,6 +225,7 @@ const merchant = (id) => DB.merchants.find((m) => m.id === id);
 const offer = (id) => DB.offers.find((o) => o.id === id);
 const booking = (id) => DB.bookings.find((b) => b.id === id);
 const record = (id) => DB.records.find((r) => r.id === id);
+const courierOf = (carrierId, id) => carrier(carrierId)?.couriers?.find((x) => x.id === id);
 
 function usedSlots(offerId) { return DB.bookings.filter((b) => b.offerId === offerId && HOLDS_SLOT.includes(b.status)).length; }
 function remaining(o) { return Math.max(0, o.capacity - usedSlots(o.id)); }
@@ -538,7 +555,9 @@ route('/carrier/bookings', () => {
       <div class="muted small">${esc(b.address)}</div>
       <div class="trip-facts" style="padding:8px 0 0"><span>${IC.wallet}${codLine(b)}</span><span>${IC.weight}${num(b.weight)} كجم</span><span>سعر الشحن ${money(b.price)}</span></div>
       ${tracker(b)}
-      ${b.status === 'accepted' ? `<div class="btn-row"><a class="btn sm" href="#/carrier/hub">استلمها بمحضر في الهب</a></div>` : ''}
+      ${b.courierId ? `<div class="muted small" style="margin-top:6px">مع المندوب ${esc(courierOf(b.carrierId, b.courierId)?.name)}</div>` : ''}
+      ${b.status === 'accepted' ? `<div class="btn-row"><button class="btn sm" data-act="go-hub" data-type="receive">استلمها بمحضر في الهب</button></div>` : ''}
+      ${b.status === 'handed_over' ? `<div class="btn-row"><button class="btn sm" data-act="go-hub" data-type="dispatch">طلّعها مع مندوب بمحضر خروج</button></div>` : ''}
       ${next.length ? `<div class="btn-row">${next.map((n) => `<button class="btn sm ${n === 'rejected' || n === 'returned' ? 'danger' : n === 'accepted' ? 'amber' : ''}" data-act="set-status" data-id="${b.id}" data-status="${n}">${ACTION_LABEL[n]}</button>`).join('')}</div>` : ''}
     </article>`;
   }).join('') : emptyState('مفيش حجوزات لسه', 'أول ما تاجر يحجز على رحلة من رحلاتك، هتلاقيه هنا.', '<a class="btn" href="#/carrier/new">اعرض مكان فاضي</a>')}`;
@@ -578,73 +597,171 @@ route('/carrier/account', () => {
     <div class="filter-label">بتحوّل إزاي؟</div>
     <div class="chips wrap">${Object.keys(REMIT).map((k) => `<label class="chip"><input type="checkbox" name="remitVia" value="${k}" ${c.remitVia.includes(k) ? 'checked' : ''}><span>${REMIT[k]}</span></label>`).join('')}</div>
     <button class="btn amber block" style="margin-top:20px">احفظ الحساب</button>
+  </form>
+  <h2>المناديب</h2>
+  <p class="muted small" style="margin:-6px 0 12px">المندوب بيمضي على محضر خروج وهو طالع بالطرود، وعلى محضر تسوية لما يرجع.</p>
+  ${c.couriers.length ? c.couriers.map((x) => {
+    const active = DB.bookings.filter((b) => b.courierId === x.id && b.dispatchRecordId && !b.settleRecordId).length;
+    return `<div class="panel account">
+      <div class="account-main"><span class="avatar">${esc(x.name.trim().charAt(0))}</span><div><h3>${esc(x.name)}</h3><span class="muted small" dir="ltr">${esc(x.phone)}</span>${active ? `<span class="muted small">، معاه ${num(active)} طرد عهدة</span>` : ''}</div></div>
+      ${active ? '' : `<button class="btn sm danger" data-act="del-courier" data-id="${x.id}">شيله</button>`}
+    </div>`;
+  }).join('') : '<p class="muted">لسه ما ضفتش مناديب.</p>'}
+  <form class="panel" data-form="courier">
+    <div class="form-section" style="margin-top:0">ضيف مندوب</div>
+    <div class="form-grid">
+      <div class="field"><label for="cr-name">الاسم بالكامل</label><input id="cr-name" name="name" required></div>
+      <div class="field"><label for="cr-phone">الموبايل</label><input id="cr-phone" name="phone" type="tel" required pattern="01[0-9]{9}" dir="ltr" placeholder="01xxxxxxxxx"></div>
+      <div class="field full"><label for="cr-nid">الرقم القومي</label><input id="cr-nid" name="nid" inputmode="numeric" pattern="[0-9]{14}" dir="ltr" placeholder="14 رقم"><div class="hint">بيتكتب في محضر الخروج. لو سبته فاضي، هيتطلب وقت الإمضاء.</div></div>
+    </div>
+    <button class="btn block" style="margin-top:14px">ضيف المندوب</button>
   </form>`;
 });
 
-// ----- الهب: الاستلام والمرتجعات بالمحضر -----
-let HUB = { type: 'receive', merchantId: '', selected: [] };
-function hubEligible(carrierId, type, merchantId) {
-  return DB.bookings.filter((b) => b.carrierId === carrierId && (!merchantId || b.merchantId === merchantId) &&
-    (type === 'receive' ? b.status === 'accepted' : (b.status === 'returned' && !b.returnRecordId)));
+// ----- الهب: الاستلام، الخروج للتوزيع، التسوية، المرتجعات -----
+let HUB = { type: 'receive', partyId: '', selected: [], outcome: {} };
+const HUB_TABS = [['receive', 'استلام من تاجر'], ['dispatch', 'خروج مندوب'], ['settle', 'تسوية مندوب'], ['return', 'مرتجعات للتاجر']];
+const isCourierType = (t) => t === 'dispatch' || t === 'settle';
+function hubEligible(carrierId, type, partyId) {
+  return DB.bookings.filter((b) => {
+    if (b.carrierId !== carrierId) return false;
+    if (type === 'receive') return b.status === 'accepted' && (!partyId || b.merchantId === partyId);
+    if (type === 'return') return b.status === 'returned' && !b.returnRecordId && !!b.settleRecordId === !!b.dispatchRecordId && (!partyId || b.merchantId === partyId);
+    if (type === 'dispatch') return b.status === 'handed_over';
+    if (type === 'settle') return b.dispatchRecordId && !b.settleRecordId && (!partyId || b.courierId === partyId);
+    return false;
+  });
 }
+function hubParties(c, type) {
+  const all = hubEligible(c.id, type, '');
+  if (type === 'dispatch') return all.length ? (c.couriers || []) : [];
+  if (type === 'settle') return [...new Set(all.map((b) => b.courierId))].map((id) => courierOf(c.id, id)).filter(Boolean);
+  return [...new Set(all.map((b) => b.merchantId))].map(merchant).filter(Boolean);
+}
+function hubList(carrierId) { return hubEligible(carrierId, HUB.type, HUB.type === 'dispatch' ? '' : HUB.partyId); }
+function sumCod(list, fn) { return list.filter(fn).reduce((a, b) => a + Number(b.cod || 0), 0); }
+function settleOutcome(b) { return HUB.outcome[b.id] || (b.status === 'returned' ? 'returned' : 'delivered'); }
+
 route('/carrier/hub', () => {
   const s = requireRole('carrier'); if (!s) return '';
-  const all = hubEligible(s.id, HUB.type, '');
-  const merchants = [...new Set(all.map((b) => b.merchantId))].map(merchant).filter(Boolean);
-  if (HUB.merchantId && !merchants.find((m) => m.id === HUB.merchantId)) HUB.merchantId = '';
-  if (!HUB.merchantId && merchants.length === 1) HUB.merchantId = merchants[0].id;
-  const list = HUB.merchantId ? hubEligible(s.id, HUB.type, HUB.merchantId) : [];
-  HUB.selected = HUB.selected.filter((id) => list.find((b) => b.id === id));
+  const c = carrier(s.id);
+  const t = HUB.type;
+  const parties = hubParties(c, t);
+  if (HUB.partyId && !parties.find((p) => p.id === HUB.partyId)) HUB.partyId = '';
+  if (!HUB.partyId && parties.length === 1) HUB.partyId = parties[0].id;
+  const list = HUB.partyId ? hubEligible(s.id, t, t === 'dispatch' ? '' : HUB.partyId) : [];
+  if (t === 'settle') HUB.selected = list.map((b) => b.id);
+  else HUB.selected = HUB.selected.filter((id) => list.find((b) => b.id === id));
   const sel = list.filter((b) => HUB.selected.includes(b.id));
-  const totalCod = sel.reduce((a, b) => a + Number(b.cod || 0), 0);
   const records = DB.records.filter((r) => r.carrierId === s.id).slice().reverse();
-  const isRecv = HUB.type === 'receive';
+  const party = isCourierType(t) ? courierOf(s.id, HUB.partyId) : merchant(HUB.partyId);
   if (sel.length) AFTER = initSignaturePads;
-  return `<div class="page-head"><h1>الهب</h1><p class="lead">استلم الشحنات من التاجر أو سلّمه المرتجعات بمحضر، يمضي عليه الطرفين من الموبايل.</p></div>
-  <div class="segment" role="tablist">
-    <button role="tab" aria-selected="${isRecv}" class="${isRecv ? 'on' : ''}" data-act="hub-type" data-type="receive">استلام من تاجر</button>
-    <button role="tab" aria-selected="${!isRecv}" class="${!isRecv ? 'on' : ''}" data-act="hub-type" data-type="return">تسليم مرتجعات</button>
-  </div>
-  ${!merchants.length ? emptyState(isRecv ? 'مفيش شحنات مستنية استلام' : 'مفيش مرتجعات مستنية تتسلم', isRecv ? 'لما تقبل حجز، الشحنة بتظهر هنا لحد ما تستلمها من التاجر.' : 'الشحنات اللي رجعت مرتجع بتظهر هنا لحد ما تسلّمها للتاجر.') : `
-  <div class="filter-label">التاجر</div>
-  <div class="chips">${merchants.map((m) => `<label class="chip"><input type="radio" name="hub-merchant" value="${m.id}" ${HUB.merchantId === m.id ? 'checked' : ''} data-act="hub-merchant"><span>${esc(m.name)}</span></label>`).join('')}</div>
-  ${HUB.merchantId ? `
-  <div class="hub-bar">
-    <button class="btn amber" data-act="hub-scan">${IC.scan}اعمل سكان للشحنات</button>
-    <button class="btn ghost sm" data-act="hub-all">${sel.length === list.length ? 'شيل التحديد' : 'حدد الكل'}</button>
-  </div>
-  <div class="checklist">
-    ${list.map((b) => `<label class="check-row ${HUB.selected.includes(b.id) ? 'on' : ''}">
-      <input type="checkbox" data-act="hub-pick" value="${b.id}" ${HUB.selected.includes(b.id) ? 'checked' : ''}>
-      <span class="tick">${IC.check}</span>
-      <span class="check-main"><b dir="ltr">${esc(b.code)}</b><span>${esc(b.recipient)} في ${esc(b.zone)}${b.ref ? `، أوردر <span dir="ltr">${esc(b.ref)}</span>` : ''}</span></span>
-      <span class="check-cod">${Number(b.cod) > 0 ? money(b.cod) : 'مدفوع'}</span>
-    </label>`).join('')}
-  </div>
-  <div class="tally"><span>${num(sel.length)} من ${num(list.length)} شحنة</span><span>إجمالي التحصيل ${money(totalCod)}</span></div>
+
+  const empty = {
+    receive: ['مفيش شحنات مستنية استلام', 'لما تقبل حجز، الشحنة بتظهر هنا لحد ما تستلمها من التاجر.'],
+    dispatch: c.couriers.length ? ['مفيش شحنات في الهب جاهزة للتوزيع', 'الشحنات اللي استلمتها بمحضر من التاجر بتظهر هنا عشان تطلّعها مع مندوب.'] : ['لسه ما ضفتش مناديب', 'ضيف المناديب بتوعك من صفحة "حسابي" الأول.'],
+    settle: ['مفيش مناديب عليهم عهدة', 'المندوب اللي خرج بمحضر بيظهر هنا لما يرجع عشان تسوّي عهدته.'],
+    return: ['مفيش مرتجعات مستنية تتسلم', 'المرتجعات اللي اتسوّت مع المندوب بتظهر هنا لحد ما تسلّمها للتاجر.']
+  }[t];
+  const partyLabel = isCourierType(t) ? 'المندوب' : 'التاجر';
+
+  // أرقام الملخص
+  const delivered = t === 'settle' ? sel.filter((b) => settleOutcome(b) === 'delivered') : sel;
+  const cashDue = sumCod(delivered, isCash);
+  const nonCash = sumCod(delivered, isNonCash);
+  const returnedN = t === 'settle' ? sel.filter((b) => settleOutcome(b) === 'returned').length : 0;
+
+  const rows = t === 'settle'
+    ? `<div class="checklist">${list.map((b) => {
+        const oc = settleOutcome(b);
+        return `<div class="check-row on settle-row">
+          <span class="check-main"><b dir="ltr">${esc(b.code)}</b><span>${esc(b.recipient)} في ${esc(b.zone)}، ${Number(b.cod) > 0 ? `${money(b.cod)} ${payLabel(b.payMethod)}` : 'مدفوع'}</span></span>
+          <span class="outcome" role="group" aria-label="نتيجة الشحنة">
+            <button type="button" class="${oc === 'delivered' ? 'on' : ''}" data-act="outcome" data-id="${b.id}" data-v="delivered">اتسلمت</button>
+            <button type="button" class="${oc === 'returned' ? 'on bad' : ''}" data-act="outcome" data-id="${b.id}" data-v="returned">مرتجع</button>
+          </span>
+        </div>`;
+      }).join('')}</div>`
+    : `<div class="hub-bar">
+        <button class="btn amber" data-act="hub-scan">${IC.scan}اعمل سكان للشحنات</button>
+        <button class="btn ghost sm" data-act="hub-all">${sel.length === list.length ? 'شيل التحديد' : 'حدد الكل'}</button>
+      </div>
+      <div class="checklist">${list.map((b) => `<label class="check-row ${HUB.selected.includes(b.id) ? 'on' : ''}">
+        <input type="checkbox" data-act="hub-pick" value="${b.id}" ${HUB.selected.includes(b.id) ? 'checked' : ''}>
+        <span class="tick">${IC.check}</span>
+        <span class="check-main"><b dir="ltr">${esc(b.code)}</b><span>${esc(b.recipient)} في ${esc(b.zone)}${t === 'dispatch' ? `، ${esc(merchant(b.merchantId)?.name)}` : ''}${b.ref ? `، أوردر <span dir="ltr">${esc(b.ref)}</span>` : ''}</span></span>
+        <span class="check-cod">${Number(b.cod) > 0 ? `${money(b.cod)}<small>${payLabel(b.payMethod)}</small>` : 'مدفوع'}</span>
+      </label>`).join('')}</div>`;
+
+  const tally = t === 'settle'
+    ? `<div class="sum-grid">
+        <div><b>${num(sel.length - returnedN)}</b><span>اتسلمت</span></div>
+        <div><b>${num(returnedN)}</b><span>مرتجع</span></div>
+        <div><b>${money(cashDue)}</b><span>كاش مطلوب توريده</span></div>
+        <div><b>${money(nonCash)}</b><span>اتحصّل فيزا وغيره</span></div>
+      </div>`
+    : `<div class="sum-grid">
+        <div><b>${num(sel.length)}</b><span>من ${num(list.length)} شحنة</span></div>
+        <div><b>${money(cashDue)}</b><span>تحصيل كاش</span></div>
+        <div><b>${money(nonCash)}</b><span>تحصيل فيزا وغيره</span></div>
+        <div><b>${num(sel.filter((b) => !(Number(b.cod) > 0)).length)}</b><span>مدفوعة مسبقاً</span></div>
+      </div>`;
+
+  // مين بيسلّم ومين بيستلم في كل نوع
+  const roles = {
+    receive: [`المسلِّم عن ${party?.name || ''}`, `المستلِم عن ${c.name}`, 'مندوب التاجر بيسلّم، ومسؤول الهب بيستلم.'],
+    return: [`المستلِم عن ${party?.name || ''}`, `المسلِّم عن ${c.name}`, 'مسؤول الهب بيسلّم المرتجعات، ومندوب التاجر بيستلم.'],
+    dispatch: ['المستلِم: مندوب التوزيع', `المسلِّم: مسؤول الهب عن ${c.name}`, 'المندوب بيستلم الطرود على سبيل الأمانة، ومسؤول الهب بيسلّم.'],
+    settle: ['المسلِّم: مندوب التوزيع', `المستلِم: مسؤول الهب عن ${c.name}`, 'المندوب بيورّد الكاش ويرجّع المرتجعات والماكينات، ومسؤول الهب بيستلم.']
+  }[t];
+  const aPrefill = isCourierType(t) && party ? { name: party.name, nid: party.nid || '' } : { name: '', nid: '' };
+
+  const extraFields = t === 'dispatch'
+    ? `<div class="form-grid" style="margin-bottom:12px"><div class="field"><label for="x-pos">عدد ماكينات POS مع المندوب</label><input id="x-pos" name="pos" type="number" min="0" max="20" value="${sel.some(isNonCash) ? 1 : 0}" required></div></div>`
+    : t === 'settle'
+      ? `<div class="form-grid" style="margin-bottom:12px">
+          <div class="field"><label for="x-cash">الكاش اللي المندوب ورّده فعلاً (ج)</label><input id="x-cash" name="cashIn" type="number" min="0" step="0.01" value="${cashDue}" required data-due="${cashDue}" data-act="cash-input"><div class="hint" id="x-short">المطلوب ${money(cashDue)}</div></div>
+          <div class="field"><label for="x-posback">ماكينات POS اللي رجعت</label><input id="x-posback" name="posBack" type="number" min="0" max="20" value="${dispatchPos(list)}" required></div>
+        </div>`
+      : '';
+
+  return `<div class="page-head"><h1>الهب</h1><p class="lead">كل حركة للشحنات في الهب بمحضر يمضي عليه الطرفين: من التاجر، للمندوب، ومن المندوب، ولحد المرتجع للتاجر.</p></div>
+  <div class="segment four" role="tablist">${HUB_TABS.map(([k, l]) => `<button role="tab" aria-selected="${t === k}" class="${t === k ? 'on' : ''}" data-act="hub-type" data-type="${k}">${l}</button>`).join('')}</div>
+  ${!parties.length ? emptyState(empty[0], empty[1], t === 'dispatch' && !c.couriers.length ? '<a class="btn" href="#/carrier/account">ضيف مناديب</a>' : '') : `
+  <div class="filter-label">${partyLabel}</div>
+  <div class="chips">${parties.map((p) => `<label class="chip"><input type="radio" name="hub-party" value="${p.id}" ${HUB.partyId === p.id ? 'checked' : ''} data-act="hub-party"><span>${esc(p.name)}</span></label>`).join('')}</div>
+  ${HUB.partyId ? `${rows}${tally}
   ${sel.length ? `
   <form class="panel" data-form="record">
+    ${extraFields}
     <div class="form-section" style="margin-top:0">الإمضاءات</div>
-    <p class="muted small" style="margin:-4px 0 12px">${isRecv ? 'مندوب التاجر بيسلّم، ومسؤول الهب بيستلم.' : 'مسؤول الهب بيسلّم المرتجعات، ومندوب التاجر بيستلم.'} كل طرف يكتب اسمه ويمضي في المربع بتاعه.</p>
+    <p class="muted small" style="margin:-4px 0 12px">${roles[2]} كل طرف يكتب اسمه ويمضي في المربع بتاعه. البصمة بتتاخد على النسخة المطبوعة.</p>
     <div class="sign-grid">
-      <div class="sig-box"><div class="sig-title">${isRecv ? 'المسلِّم' : 'المستلِم'} عن ${esc(merchant(HUB.merchantId)?.name)}</div>
-        <input name="mName" required placeholder="الاسم بالكامل"><input name="mNid" inputmode="numeric" pattern="[0-9]{14}" placeholder="الرقم القومي (اختياري)" dir="ltr">
-        <canvas class="sig" id="sig-m" aria-label="مكان إمضاء التاجر"></canvas><button type="button" class="link-btn" data-act="clear-sig" data-for="sig-m">امسح الإمضاء</button></div>
-      <div class="sig-box"><div class="sig-title">${isRecv ? 'المستلِم' : 'المسلِّم'} عن ${esc(carrier(s.id)?.name)}</div>
-        <input name="cName" required placeholder="الاسم بالكامل"><input name="cNid" inputmode="numeric" pattern="[0-9]{14}" placeholder="الرقم القومي (اختياري)" dir="ltr">
-        <canvas class="sig" id="sig-c" aria-label="مكان إمضاء شركة الشحن"></canvas><button type="button" class="link-btn" data-act="clear-sig" data-for="sig-c">امسح الإمضاء</button></div>
+      <div class="sig-box"><div class="sig-title">${esc(roles[0])}</div>
+        <input name="aName" required placeholder="الاسم بالكامل" value="${esc(aPrefill.name)}"><input name="aNid" inputmode="numeric" pattern="[0-9]{14}" placeholder="الرقم القومي${isCourierType(t) ? '' : ' (اختياري)'}" dir="ltr" value="${esc(aPrefill.nid)}" ${isCourierType(t) ? 'required' : ''}>
+        <canvas class="sig" id="sig-a" aria-label="مكان الإمضاء"></canvas><button type="button" class="link-btn" data-act="clear-sig" data-for="sig-a">امسح الإمضاء</button></div>
+      <div class="sig-box"><div class="sig-title">${esc(roles[1])}</div>
+        <input name="bName" required placeholder="الاسم بالكامل"><input name="bNid" inputmode="numeric" pattern="[0-9]{14}" placeholder="الرقم القومي (اختياري)" dir="ltr">
+        <canvas class="sig" id="sig-b" aria-label="مكان الإمضاء"></canvas><button type="button" class="link-btn" data-act="clear-sig" data-for="sig-b">امسح الإمضاء</button></div>
     </div>
-    <div class="field" style="margin-top:12px"><label for="r-notes">ملاحظات على حالة الشحنات (اختياري)</label><textarea id="r-notes" name="notes" placeholder="مثلاً: كرتونة الشحنة FT-XXXX فيها خبطة من بره"></textarea></div>
+    <div class="field" style="margin-top:12px"><label for="r-notes">ملاحظات (اختياري)</label><textarea id="r-notes" name="notes" placeholder="مثلاً: كرتونة الشحنة FT-XXXX فيها خبطة من بره"></textarea></div>
     <button class="btn amber block" style="margin-top:12px">اعتمد المحضر (${num(sel.length)} شحنة)</button>
   </form>` : ''}` : ''}`}
   <h2>المحاضر</h2>
   ${records.length ? recordList(records) : '<p class="muted">لسه ما فيش محاضر.</p>'}`;
 });
+function dispatchPos(list) {
+  const ids = [...new Set(list.map((b) => b.dispatchRecordId).filter(Boolean))];
+  return ids.reduce((a, id) => a + Number(record(id)?.extra?.pos || 0), 0);
+}
 
+function recordParty(r) {
+  return isCourierType(r.type) ? (courierOf(r.carrierId, r.courierId)?.name || r.courierRep?.name) : merchant(r.merchantId)?.name;
+}
 function recordList(records) {
   return records.map((r) => `<a class="panel record-row" href="#/record/${r.id}">
-    <span class="rec-ic">${IC.doc}</span>
-    <span class="rec-main"><b>${r.type === 'receive' ? 'محضر استلام' : 'محضر تسليم مرتجعات'} رقم ${num(r.no)}</b><span>${esc(merchant(r.merchantId)?.name)} و${esc(carrier(r.carrierId)?.name)}، ${fmtDT(r.createdAt)}</span></span>
+    <span class="rec-ic ${r.type}">${IC.doc}</span>
+    <span class="rec-main"><b>${RECORD_TITLE[r.type]} رقم ${num(r.no)}</b><span>${esc(recordParty(r))} و${esc(carrier(r.carrierId)?.name)}، ${fmtDT(r.createdAt)}</span></span>
     <span class="rec-count">${num(r.bookingIds.length)} شحنة</span>
   </a>`).join('');
 }
@@ -783,39 +900,67 @@ route('/record/:id', (id) => {
   const r = record(id);
   if (!r) return emptyState('المحضر مش موجود', 'ارجع لقائمة المحاضر.', '<a class="btn" href="#/">الرئيسية</a>');
   const c = carrier(r.carrierId), m = merchant(r.merchantId);
+  const t = r.type, courierT = isCourierType(t);
+  const cr = courierT ? (courierOf(r.carrierId, r.courierId) || {}) : null;
+  const rep = courierT ? r.courierRep : r.merchantRep; // الطرف التاني
+  const hub = r.carrierRep;
   const items = r.items;
-  const totalCod = items.reduce((a, x) => a + Number(x.cod || 0), 0);
-  const isRecv = r.type === 'receive';
+  const isDel = (x) => t !== 'settle' || x.outcome === 'delivered';
+  const cashT = items.filter((x) => isDel(x) && Number(x.cod) > 0 && x.payMethod === 'cash').reduce((a, x) => a + Number(x.cod), 0);
+  const nonCashT = items.filter((x) => isDel(x) && Number(x.cod) > 0 && x.payMethod !== 'cash').reduce((a, x) => a + Number(x.cod), 0);
+  const prepaidN = items.filter((x) => !(Number(x.cod) > 0)).length;
   const s = getSession();
-  const back = s?.role === 'carrier' ? '#/carrier/hub' : '#/merchant/records';
+  const back = s?.role === 'carrier' ? '#/carrier/hub' : s?.role === 'admin' ? '#/admin' : '#/merchant/records';
   const valid = fingerprint(recordPayload(r)) === r.fingerprint;
   AFTER = () => drawQR('rec-qr', `${r.serial}|${r.fingerprint}`);
-  const giver = isRecv ? `${esc(r.merchantRep.name)} عن ${esc(m?.name)}` : `${esc(r.carrierRep.name)} عن ${esc(c?.name)}`;
-  const taker = isRecv ? `${esc(r.carrierRep.name)} عن ${esc(c?.name)}` : `${esc(r.merchantRep.name)} عن ${esc(m?.name)}`;
+  const ex = r.extra || {};
+  const who = (p, org) => `${esc(p.name)}${p.nid ? ` (رقم قومي ${esc(p.nid)})` : ''}${org ? ` عن ${esc(org)}` : ''}`;
+  const delivN = items.filter((x) => x.outcome === 'delivered').length;
+  const retN = items.filter((x) => x.outcome === 'returned').length;
+
+  const body = {
+    receive: `أقر أنا ${who(hub, c?.name)} بأنني استلمت من ${who(rep, m?.name)} عدد (${num(items.length)}) شحنة بحالتها الظاهرية الموضحة، وذلك على سبيل الأمانة لتوصيلها للعملاء المذكورين في البيان التالي وتحصيل المبالغ الموضحة قرين كل منها. وتلتزم شركة الشحن بتوصيل الشحنات، وتوريد مبالغ التحصيل للتاجر خلال (${num(r.terms.remitDays)}) أيام من التسليم للعميل، وإعادة ما لم يُسلَّم منها للتاجر، وتعويض التاجر عن الفقد أو التلف بقيمة الشحنة وبحد أقصى (${money(r.terms.compCap)}) للشحنة الواحدة.`,
+    return: `أقر أنا ${who(rep, m?.name)} بأنني استلمت من ${who(hub, c?.name)} عدد (${num(items.length)}) شحنة مرتجعة بحالتها الظاهرية الموضحة، طبقاً للبيان التالي. وبالتوقيع على هذا المحضر تنتهي مسؤولية شركة الشحن عن هذه الشحنات.`,
+    dispatch: `أقر أنا ${who(rep)} بأنني استلمت من ${who(hub, c?.name)} عدد (${num(items.length)}) طرد بحالة سليمة خالية من أي عيب ظاهر، وعدد (${num(ex.pos || 0)}) ماكينة دفع إلكتروني (POS)، وذلك على سبيل الأمانة، لتوصيل الطرود للعملاء المذكورين في البيان التالي وتحصيل المبالغ الموضحة قرين كل منها. وأتعهد بتوريد كامل المبالغ المحصّلة، وإعادة الطرود التي لم تُسلَّم والماكينات، إلى الشركة في نفس يوم التوزيع أو فور طلبها. وأقر بأن امتناعي عن الرد أو التوريد عند الطلب يعرّضني للمساءلة المدنية والجنائية، بما في ذلك المساءلة عن جريمة خيانة الأمانة.`,
+    settle: `أقر أنا ${who(hub, c?.name)} بأنني استلمت من مندوب التوزيع ${who(rep)} مبلغ (${money(ex.cashIn || 0)}) نقداً، وعدد (${num(retN)}) طرد مرتجع، وعدد (${num(ex.posBack || 0)}) ماكينة دفع إلكتروني، وذلك تسويةً لعهدته بموجب محضر الخروج رقم (${esc((ex.dispatchSerials || []).join('، '))}). وقد أفاد المندوب بتسليم عدد (${num(delivN)}) طرد للعملاء.${Number(ex.cashIn) > Number(ex.cashDue) ? ` وقد ورّد المندوب زيادة قدرها (${money(Number(ex.cashIn) - Number(ex.cashDue))}) عن المطلوب.` : ''}${Number(ex.shortage) > 0 ? ` ويُقر المندوب بوجود عجز في التوريد قدره (${money(ex.shortage)}) يلتزم بسداده للشركة.` : ' وبذلك تُخلى عهدة المندوب عن الطرود والمبالغ الواردة في هذا المحضر.'}`
+  }[t];
+
+  const summary = t === 'settle'
+    ? [['اتسلمت للعملاء', num(delivN)], ['مرتجع', num(retN)], ['كاش مطلوب', money(cashT)], ['كاش اتورّد', money(ex.cashIn || 0)], ['عجز', money(ex.shortage || 0)], ['ماكينات رجعت', num(ex.posBack || 0)]]
+    : [['عدد الطرود', num(items.length)], ['تحصيل كاش', money(cashT)], ['تحصيل فيزا وغيره', money(nonCashT)], ['مدفوعة مسبقاً', num(prepaidN)], ...(t === 'dispatch' ? [['ماكينات POS', num(ex.pos || 0)]] : [])];
+
+  const secondParty = courierT
+    ? `<div><small>الطرف الثاني (مندوب التوزيع)</small><b>${esc(rep.name)}</b>${rep.nid ? `<span>رقم قومي <span dir="ltr">${esc(rep.nid)}</span></span>` : ''}<span dir="ltr">${esc(cr.phone || '')}</span></div>`
+    : `<div><small>الطرف الثاني (التاجر)</small><b>${esc(m?.name)}</b><span dir="ltr">${esc(m?.phone)}</span></div>`;
+  const signs = [[rep, courierT ? 'مندوب التوزيع' : `عن ${m?.name}`], [hub, `عن ${c?.name}`]];
+
   return `<div class="no-print btn-row" style="margin:0 0 14px"><button class="btn" data-act="print">اطبع المحضر</button><a class="btn ghost" href="${back}">رجوع</a></div>
   <article class="record-doc">
     <header class="rd-head">
-      <div><span class="logo-word">في طريقك</span><h1>${isRecv ? 'محضر استلام شحنات' : 'محضر تسليم مرتجعات'}</h1></div>
+      <div><span class="logo-word">في طريقك</span><h1>${RECORD_TITLE[t]}</h1></div>
       <div class="rd-serial"><div id="rec-qr" class="rd-qr"></div><span>رقم المحضر</span><b dir="ltr">${esc(r.serial)}</b></div>
     </header>
-    <p class="rd-date">حُرر يوم ${fmtFull(r.createdAt)}</p>
+    <p class="rd-date">حُرر يوم ${fmtFull(r.createdAt)}، ${esc(c?.hubArea ? 'هب ' + c.hubArea : '')}</p>
     <section class="rd-parties">
       <div><small>الطرف الأول (شركة الشحن)</small><b>${esc(c?.name)}</b><span>${esc(c?.hubAddress)}</span><span dir="ltr">${esc(c?.phone)}</span></div>
-      <div><small>الطرف الثاني (التاجر)</small><b>${esc(m?.name)}</b><span dir="ltr">${esc(m?.phone)}</span></div>
+      ${secondParty}
     </section>
-    <p class="rd-body">${isRecv
-      ? `أقر أنا ${taker} بأنني استلمت من ${giver} عدد (${num(items.length)}) شحنة، بحالتها الظاهرية الموضحة، وبإجمالي مبالغ مطلوب تحصيلها من العملاء قدره (${money(totalCod)})، طبقاً للبيان التالي. وتلتزم شركة الشحن بتوصيل الشحنات، وتوريد مبالغ التحصيل للتاجر خلال (${num(r.terms.remitDays)}) أيام من التسليم للعميل، وتعويض التاجر عن الفقد أو التلف بقيمة الشحنة وبحد أقصى (${money(r.terms.compCap)}) للشحنة الواحدة.`
-      : `أقر أنا ${taker} بأنني استلمت من ${giver} عدد (${num(items.length)}) شحنة مرتجعة، بحالتها الظاهرية الموضحة، طبقاً للبيان التالي. وبالتوقيع على هذا المحضر تنتهي مسؤولية شركة الشحن عن هذه الشحنات.`}</p>
+    <section class="rd-summary">${summary.map(([l, v]) => `<div><span>${l}</span><b>${v}</b></div>`).join('')}</section>
+    <p class="rd-body">${body}</p>
     <div class="table-wrap rd-table"><table>
-      <thead><tr><th>م</th><th>كود الشحنة</th><th>أوردر</th><th>المستلم</th><th>المنطقة</th><th>التحصيل</th></tr></thead>
-      <tbody>${items.map((x, i) => `<tr><td class="num">${num(i + 1)}</td><td dir="ltr" style="text-align:right">${esc(x.code)}</td><td dir="ltr" style="text-align:right">${esc(x.ref || '—')}</td><td>${esc(x.recipient)}</td><td>${esc(x.zone)}</td><td>${Number(x.cod) > 0 ? `${money(x.cod)}<br><small class="muted">${payLabel(x.payMethod)}</small>` : 'مدفوع'}</td></tr>`).join('')}</tbody>
-      <tfoot><tr><td colspan="5">الإجمالي: ${num(items.length)} شحنة</td><td class="num">${money(totalCod)}</td></tr></tfoot>
+      <thead><tr><th>م</th><th>كود الشحنة</th><th>أوردر</th><th>المستلم</th><th>المنطقة</th><th>طريقة الدفع</th><th>التحصيل</th>${t === 'settle' ? '<th>النتيجة</th>' : ''}</tr></thead>
+      <tbody>${items.map((x, i) => `<tr><td class="num">${num(i + 1)}</td><td dir="ltr" style="text-align:right">${esc(x.code)}</td><td dir="ltr" style="text-align:right">${esc(x.ref || '—')}</td><td>${esc(x.recipient)}</td><td>${esc(x.zone)}</td><td>${Number(x.cod) > 0 ? payLabel(x.payMethod) : 'مدفوعة'}</td><td class="num">${Number(x.cod) > 0 ? money(x.cod) : '—'}</td>${t === 'settle' ? `<td>${x.outcome === 'delivered' ? 'اتسلمت' : 'مرتجع'}</td>` : ''}</tr>`).join('')}</tbody>
+      <tfoot>
+        <tr><td colspan="${t === 'settle' ? 6 : 6}">إجمالي الكاش</td><td class="num">${money(cashT)}</td>${t === 'settle' ? '<td></td>' : ''}</tr>
+        <tr><td colspan="6">إجمالي فيزا وطرق تانية</td><td class="num">${money(nonCashT)}</td>${t === 'settle' ? '<td></td>' : ''}</tr>
+        <tr class="grand"><td colspan="6">الإجمالي الكلي (${num(items.length)} شحنة)</td><td class="num">${money(cashT + nonCashT)}</td>${t === 'settle' ? '<td></td>' : ''}</tr>
+      </tfoot>
     </table></div>
-    ${r.notes ? `<p class="rd-notes"><b>ملاحظات:</b> ${esc(r.notes)}</p>` : '<p class="rd-notes">لا توجد ملاحظات على الحالة الظاهرية للشحنات.</p>'}
+    ${r.notes ? `<p class="rd-notes"><b>ملاحظات:</b> ${esc(r.notes)}</p>` : '<p class="rd-notes">لا توجد ملاحظات.</p>'}
     <section class="rd-signs">
-      ${[['merchantRep', `عن ${m?.name}`], ['carrierRep', `عن ${c?.name}`]].map(([k, l]) => `<div>
-        <small>${esc(l)}</small><b>${esc(r[k].name)}</b>${r[k].nid ? `<span dir="ltr">ر.ق ${esc(r[k].nid)}</span>` : ''}
-        <img src="${r[k].sig}" alt="إمضاء ${esc(r[k].name)}"></div>`).join('')}
+      ${signs.map(([p, l]) => `<div>
+        <small>${esc(l)}</small><b>${esc(p.name)}</b>${p.nid ? `<span dir="ltr">ر.ق ${esc(p.nid)}</span>` : ''}
+        <div class="sign-row"><img src="${p.sig}" alt="إمضاء ${esc(p.name)}"><span class="thumb">بصمة إبهام<br>اليد اليمنى</span></div></div>`).join('')}
     </section>
     <footer class="rd-foot">
       <span>بصمة المحضر: <b dir="ltr">${esc(r.fingerprint)}</b> ${valid ? '<em class="ok">سليم، ما اتعدلش بعد الإمضاء</em>' : '<em class="bad">المحتوى اتغيّر بعد الإمضاء</em>'}</span>
@@ -824,8 +969,11 @@ route('/record/:id', (id) => {
   </article>`;
 });
 function recordPayload(r) {
-  return JSON.stringify([r.serial, r.type, r.carrierId, r.merchantId, r.createdAt, r.items, r.terms, r.notes,
-    r.merchantRep.name, r.merchantRep.nid, r.merchantRep.sig.length, r.carrierRep.name, r.carrierRep.nid, r.carrierRep.sig.length]);
+  const rep = r.merchantRep || r.courierRep;
+  const base = [r.serial, r.type, r.carrierId, r.merchantId, r.createdAt, r.items, r.terms, r.notes,
+    rep.name, rep.nid, rep.sig.length, r.carrierRep.name, r.carrierRep.nid, r.carrierRep.sig.length];
+  if (r.courierId || r.extra) base.push(r.courierId || '', r.extra || {});
+  return JSON.stringify(base);
 }
 
 // ---------- الإدارة ----------
@@ -917,28 +1065,31 @@ document.addEventListener('click', (e) => {
     return;
   }
   // الهب
-  if (act === 'hub-type') { HUB = { type: el.dataset.type, merchantId: '', selected: [] }; render(true); return; }
-  if (act === 'hub-merchant') { HUB.merchantId = el.value; HUB.selected = []; render(true); return; }
+  if (act === 'go-hub') { HUB = { type: el.dataset.type, partyId: '', selected: [], outcome: {} }; go('/carrier/hub'); return; }
+  if (act === 'hub-type') { HUB = { type: el.dataset.type, partyId: '', selected: [], outcome: {} }; render(true); return; }
+  if (act === 'hub-party') { HUB.partyId = el.value; HUB.selected = []; HUB.outcome = {}; render(true); return; }
+  if (act === 'outcome') { HUB.outcome[el.dataset.id] = el.dataset.v; render(true); return; }
   if (act === 'hub-pick') {
     HUB.selected = el.checked ? [...new Set([...HUB.selected, el.value])] : HUB.selected.filter((x) => x !== el.value);
     render(true); return;
   }
   if (act === 'hub-all') {
-    const list = hubEligible(s.id, HUB.type, HUB.merchantId);
+    const list = hubList(s.id);
     HUB.selected = HUB.selected.length === list.length ? [] : list.map((b) => b.id);
     render(true); return;
   }
   if (act === 'hub-scan') {
+    const titles = { receive: 'سكان الشحنات اللي بتستلمها من التاجر', dispatch: 'سكان الطرود اللي خارجة مع المندوب', return: 'سكان المرتجعات اللي بتسلّمها للتاجر' };
     openScanner({
-      title: HUB.type === 'receive' ? 'سكان الشحنات اللي بتستلمها' : 'سكان المرتجعات اللي بتسلّمها',
+      title: titles[HUB.type] || 'سكان',
       hint: 'اعمل سكان للـ QR اللي على البوليصة، أو باركود الأوردر بتاع التاجر. الكاميرا هتفضل مفتوحة لحد ما تقفلها.',
       continuous: true,
       onCode: (text) => {
-        const list = hubEligible(s.id, HUB.type, HUB.merchantId);
+        const list = hubList(s.id);
         const b = list.find((x) => x.code === text || (x.ref && x.ref === text));
         if (!b) {
-          const other = DB.bookings.find((x) => x.code === text || (x.ref && x.ref === text));
-          return { ok: false, text: other ? `مش ضمن شحنات التاجر ده المستنية (${STATUS[other.status]})` : 'مش لاقي شحنة بالكود ده' };
+          const other = DB.bookings.find((x) => x.carrierId === s.id && (x.code === text || (x.ref && x.ref === text)));
+          return { ok: false, text: other ? `مش في القائمة دي، حالتها: ${STATUS[other.status]}` : 'مش لاقي شحنة بالكود ده' };
         }
         if (HUB.selected.includes(b.id)) return { ok: true, text: 'متحددة قبل كده' };
         HUB.selected.push(b.id);
@@ -948,10 +1099,23 @@ document.addEventListener('click', (e) => {
     });
     return;
   }
+  if (act === 'del-courier') {
+    const c = carrier(s.id);
+    c.couriers = c.couriers.filter((x) => x.id !== el.dataset.id);
+    save(); toast('المندوب اتشال'); render(true);
+    return;
+  }
   if (act === 'clear-sig') {
     const cv = document.getElementById(el.dataset.for);
     if (cv) { cv.getContext('2d').clearRect(0, 0, cv.width, cv.height); cv.dataset.signed = ''; cv.closest('.sig-box')?.classList.remove('signed'); }
   }
+});
+
+document.addEventListener('input', (e) => {
+  if (e.target.dataset?.act !== 'cash-input') return;
+  const due = Number(e.target.dataset.due || 0), got = Number(e.target.value || 0);
+  const h = document.getElementById('x-short');
+  if (h) { const d = due - got; h.textContent = d > 0 ? `المطلوب ${money(due)}، فيه عجز ${money(d)}` : d < 0 ? `المطلوب ${money(due)}، فيه زيادة ${money(-d)}` : `المطلوب ${money(due)}، مظبوط`; h.style.color = d > 0 ? 'var(--stop)' : ''; }
 });
 
 document.addEventListener('change', (e) => {
@@ -1051,33 +1215,58 @@ document.addEventListener('submit', (e) => {
   }
 
   if (kind === 'record') {
-    const list = hubEligible(s.id, HUB.type, HUB.merchantId).filter((b) => HUB.selected.includes(b.id));
+    const t = HUB.type;
+    const list = hubList(s.id).filter((b) => HUB.selected.includes(b.id));
     if (!list.length) { toast('حدد شحنة واحدة على الأقل'); return; }
-    const sm = document.getElementById('sig-m'), sc = document.getElementById('sig-c');
-    if (sm?.dataset.signed !== '1') { toast('ناقص إمضاء التاجر'); return; }
-    if (sc?.dataset.signed !== '1') { toast('ناقص إمضاء شركة الشحن'); return; }
+    const sa = document.getElementById('sig-a'), sb = document.getElementById('sig-b');
+    if (sa?.dataset.signed !== '1') { toast(isCourierType(t) ? 'ناقص إمضاء المندوب' : 'ناقص إمضاء التاجر'); return; }
+    if (sb?.dataset.signed !== '1') { toast('ناقص إمضاء مسؤول الهب'); return; }
     const c = carrier(s.id);
     const no = DB.records.filter((r) => r.carrierId === s.id).length + 1;
     const createdAt = new Date().toISOString();
+    const items = list.map((b) => ({ code: b.code, ref: b.ref || '', recipient: b.recipient, zone: b.zone, cod: b.cod, payMethod: b.payMethod,
+      ...(t === 'settle' ? { outcome: settleOutcome(b) } : {}) }));
     const r = {
-      id: uid('rec'), no, serial: `${HUB.type === 'receive' ? 'RC' : 'RT'}-${createdAt.slice(0, 10).replace(/-/g, '')}-${String(no).padStart(4, '0')}-${c.id.replace(/[^a-z0-9]/gi, '').slice(-3).toUpperCase()}`,
-      type: HUB.type, carrierId: s.id, merchantId: HUB.merchantId, bookingIds: list.map((b) => b.id), createdAt,
-      items: list.map((b) => ({ code: b.code, ref: b.ref || '', recipient: b.recipient, zone: b.zone, cod: b.cod, payMethod: b.payMethod })),
-      terms: { remitDays: c.remitDays, compCap: c.compCap },
-      notes: (v.notes || '').trim(),
-      merchantRep: { name: v.mName.trim(), nid: (v.mNid || '').trim(), sig: sm.toDataURL('image/png') },
-      carrierRep: { name: v.cName.trim(), nid: (v.cNid || '').trim(), sig: sc.toDataURL('image/png') }
+      id: uid('rec'), no, serial: `${RECORD_PREFIX[t]}-${createdAt.slice(0, 10).replace(/-/g, '')}-${String(no).padStart(4, '0')}-${c.id.replace(/[^a-z0-9]/gi, '').slice(-3).toUpperCase()}`,
+      type: t, carrierId: s.id, merchantId: isCourierType(t) ? '' : HUB.partyId, bookingIds: list.map((b) => b.id), createdAt,
+      items, terms: { remitDays: c.remitDays, compCap: c.compCap }, notes: (v.notes || '').trim(),
+      carrierRep: { name: v.bName.trim(), nid: (v.bNid || '').trim(), sig: sb.toDataURL('image/png') }
     };
+    const aRep = { name: v.aName.trim(), nid: (v.aNid || '').trim(), sig: sa.toDataURL('image/png') };
+    if (isCourierType(t)) {
+      r.courierId = HUB.partyId; r.courierRep = aRep;
+      if (t === 'dispatch') r.extra = { pos: Number(v.pos || 0) };
+      else {
+        const due = list.filter((b) => settleOutcome(b) === 'delivered' && isCash(b)).reduce((a, b) => a + Number(b.cod), 0);
+        const cashIn = Number(v.cashIn || 0);
+        r.extra = { cashDue: due, cashIn, shortage: Math.max(0, Math.round((due - cashIn) * 100) / 100), posBack: Number(v.posBack || 0),
+          dispatchSerials: [...new Set(list.map((b) => record(b.dispatchRecordId)?.serial).filter(Boolean))] };
+      }
+      // نحفظ الرقم القومي للمندوب لو كان فاضي
+      const cr = courierOf(s.id, HUB.partyId);
+      if (cr && !cr.nid && aRep.nid) cr.nid = aRep.nid;
+    } else {
+      r.merchantRep = aRep;
+    }
     r.fingerprint = fingerprint(recordPayload(r));
     DB.records.push(r);
     list.forEach((b) => {
-      if (HUB.type === 'receive') { setStatus(b, 'handed_over'); b.receiveRecordId = r.id; }
+      if (t === 'receive') { setStatus(b, 'handed_over'); b.receiveRecordId = r.id; }
+      else if (t === 'dispatch') { setStatus(b, 'out_for_delivery'); b.courierId = HUB.partyId; b.dispatchRecordId = r.id; }
+      else if (t === 'settle') { const oc = settleOutcome(b); if (b.status !== oc) setStatus(b, oc); b.settleRecordId = r.id; }
       else { b.returnRecordId = r.id; b.history.push({ status: 'returned_to_merchant', at: createdAt }); }
     });
     save();
-    HUB.selected = [];
+    HUB.selected = []; HUB.outcome = {};
     toast('المحضر اتعمل واتحفظ');
     go('/record/' + r.id);
+    return;
+  }
+
+  if (kind === 'courier') {
+    const c = carrier(s.id);
+    c.couriers.push({ id: uid('cr'), name: v.name.trim(), phone: v.phone.trim(), nid: (v.nid || '').trim() });
+    save(); toast('المندوب اتضاف'); render(true);
     return;
   }
 

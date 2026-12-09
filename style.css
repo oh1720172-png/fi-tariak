@@ -483,3 +483,35 @@ canvas.sig { width: 100%; height: 130px; background: #FAFBFC; border-radius: 10p
   .record-doc { border: 0; padding: 0; }
   .rd-parties > div { background: none; border: 1px solid #999; }
 }
+
+/* ===== خروج المندوب والتسوية ===== */
+.segment.four { grid-template-columns: repeat(4, 1fr); }
+.segment.four button { font-size: 13.5px; padding: 0 4px; line-height: 1.3; }
+@media (max-width: 420px) { .segment.four { grid-template-columns: 1fr 1fr; } }
+.sum-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 12px 0 14px; }
+@media (max-width: 520px) { .sum-grid { grid-template-columns: 1fr 1fr; } }
+.sum-grid > div { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+.sum-grid b { display: block; font-family: var(--display); font-size: 18px; color: var(--navy); line-height: 1.3; }
+.sum-grid span { font-size: 12.5px; color: var(--muted); }
+.check-cod small { display: block; font-family: var(--text); font-weight: 400; font-size: 12px; color: var(--muted); }
+.settle-row { grid-template-columns: 1fr auto; cursor: default; }
+.outcome { display: inline-flex; border: 1.5px solid var(--line); border-radius: 10px; overflow: hidden; }
+.outcome button { border: 0; background: var(--surface); font: inherit; font-size: 13.5px; font-weight: 600; padding: 8px 12px; color: var(--muted); cursor: pointer; }
+.outcome button.on { background: var(--go); color: #fff; }
+.outcome button.on.bad { background: var(--stop); }
+.rec-ic.dispatch { background: var(--info-soft); color: var(--navy); }
+.rec-ic.settle { background: var(--go-soft); color: var(--go); }
+.rec-ic.return { background: var(--stop-soft); color: var(--stop); }
+.rd-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin: 0 0 14px; }
+.rd-summary > div { border: 1.5px solid var(--ink); border-radius: 8px; padding: 6px 10px; display: grid; }
+.rd-summary span { font-size: 12px; color: var(--muted); }
+.rd-summary b { font-family: var(--display); font-size: 17px; }
+.rd-table tfoot tr.grand td { background: var(--amber-soft); font-size: 15px; }
+.sign-row { display: flex; align-items: flex-end; gap: 12px; }
+.sign-row img { flex: 1; min-width: 0; }
+.thumb { flex: none; width: 76px; height: 92px; border: 1.5px dashed #9AA4B2; border-radius: 10px; display: grid; place-items: center; text-align: center; font-size: 11px; color: var(--muted); line-height: 1.4; }
+@media print {
+  .rd-table thead { display: table-header-group; }
+  .rd-table tr { page-break-inside: avoid; }
+  .thumb { border-color: #555; }
+}
