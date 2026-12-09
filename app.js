@@ -619,6 +619,7 @@ route('/carrier/account', () => {
 });
 
 // ----- الهب: الاستلام، الخروج للتوزيع، التسوية، المرتجعات -----
+let PRINT_NEXT = '';
 let HUB = { type: 'receive', partyId: '', selected: [], outcome: {} };
 const HUB_TABS = [['receive', 'استلام من تاجر'], ['dispatch', 'خروج مندوب'], ['settle', 'تسوية مندوب'], ['return', 'مرتجعات للتاجر']];
 const isCourierType = (t) => t === 'dispatch' || t === 'settle';
@@ -655,7 +656,6 @@ route('/carrier/hub', () => {
   const sel = list.filter((b) => HUB.selected.includes(b.id));
   const records = DB.records.filter((r) => r.carrierId === s.id).slice().reverse();
   const party = isCourierType(t) ? courierOf(s.id, HUB.partyId) : merchant(HUB.partyId);
-  if (sel.length) AFTER = initSignaturePads;
 
   const empty = {
     receive: ['مفيش شحنات مستنية استلام', 'لما تقبل حجز، الشحنة بتظهر هنا لحد ما تستلمها من التاجر.'],
@@ -714,7 +714,6 @@ route('/carrier/hub', () => {
     dispatch: ['المستلِم: مندوب التوزيع', `المسلِّم: مسؤول الهب عن ${c.name}`, 'المندوب بيستلم الطرود على سبيل الأمانة، ومسؤول الهب بيسلّم.'],
     settle: ['المسلِّم: مندوب التوزيع', `المستلِم: مسؤول الهب عن ${c.name}`, 'المندوب بيورّد الكاش ويرجّع المرتجعات والماكينات، ومسؤول الهب بيستلم.']
   }[t];
-  const aPrefill = isCourierType(t) && party ? { name: party.name, nid: party.nid || '' } : { name: '', nid: '' };
 
   const extraFields = t === 'dispatch'
     ? `<div class="form-grid" style="margin-bottom:12px"><div class="field"><label for="x-pos">عدد ماكينات POS مع المندوب</label><input id="x-pos" name="pos" type="number" min="0" max="20" value="${sel.some(isNonCash) ? 1 : 0}" required></div></div>`
@@ -734,18 +733,9 @@ route('/carrier/hub', () => {
   ${sel.length ? `
   <form class="panel" data-form="record">
     ${extraFields}
-    <div class="form-section" style="margin-top:0">الإمضاءات</div>
-    <p class="muted small" style="margin:-4px 0 12px">${roles[2]} كل طرف يكتب اسمه ويمضي في المربع بتاعه. البصمة بتتاخد على النسخة المطبوعة.</p>
-    <div class="sign-grid">
-      <div class="sig-box"><div class="sig-title">${esc(roles[0])}</div>
-        <input name="aName" required placeholder="الاسم بالكامل" value="${esc(aPrefill.name)}"><input name="aNid" inputmode="numeric" pattern="[0-9]{14}" placeholder="الرقم القومي${isCourierType(t) ? '' : ' (اختياري)'}" dir="ltr" value="${esc(aPrefill.nid)}" ${isCourierType(t) ? 'required' : ''}>
-        <canvas class="sig" id="sig-a" aria-label="مكان الإمضاء"></canvas><button type="button" class="link-btn" data-act="clear-sig" data-for="sig-a">امسح الإمضاء</button></div>
-      <div class="sig-box"><div class="sig-title">${esc(roles[1])}</div>
-        <input name="bName" required placeholder="الاسم بالكامل"><input name="bNid" inputmode="numeric" pattern="[0-9]{14}" placeholder="الرقم القومي (اختياري)" dir="ltr">
-        <canvas class="sig" id="sig-b" aria-label="مكان الإمضاء"></canvas><button type="button" class="link-btn" data-act="clear-sig" data-for="sig-b">امسح الإمضاء</button></div>
-    </div>
+    <div class="print-note">${IC.doc}<span>المحضر بيتطبع نسختين. كل طرف يكتب اسمه ورقمه القومي ويمضي ويبصم على الورق، وياخد نسخة.</span></div>
     <div class="field" style="margin-top:12px"><label for="r-notes">ملاحظات (اختياري)</label><textarea id="r-notes" name="notes" placeholder="مثلاً: كرتونة الشحنة FT-XXXX فيها خبطة من بره"></textarea></div>
-    <button class="btn amber block" style="margin-top:12px">اعتمد المحضر (${num(sel.length)} شحنة)</button>
+    <button class="btn amber block" style="margin-top:12px">اعتمد المحضر واطبعه (${num(sel.length)} شحنة)</button>
   </form>` : ''}` : ''}`}
   <h2>المحاضر</h2>
   ${records.length ? recordList(records) : '<p class="muted">لسه ما فيش محاضر.</p>'}`;
@@ -756,7 +746,7 @@ function dispatchPos(list) {
 }
 
 function recordParty(r) {
-  return isCourierType(r.type) ? (courierOf(r.carrierId, r.courierId)?.name || r.courierRep?.name) : merchant(r.merchantId)?.name;
+  return isCourierType(r.type) ? (r.courierRep?.name || courierOf(r.carrierId, r.courierId)?.name) : merchant(r.merchantId)?.name;
 }
 function recordList(records) {
   return records.map((r) => `<a class="panel record-row" href="#/record/${r.id}">
@@ -896,13 +886,14 @@ async function drawQR(elId, text) {
 }
 
 // ----- عرض المحضر -----
+const BLANK = '<span class="blank"></span>';
 route('/record/:id', (id) => {
   const r = record(id);
   if (!r) return emptyState('المحضر مش موجود', 'ارجع لقائمة المحاضر.', '<a class="btn" href="#/">الرئيسية</a>');
   const c = carrier(r.carrierId), m = merchant(r.merchantId);
-  const t = r.type, courierT = isCourierType(t);
+  const t = r.type, courierT = isCourierType(t), paper = r.signMode === 'paper';
   const cr = courierT ? (courierOf(r.carrierId, r.courierId) || {}) : null;
-  const rep = courierT ? r.courierRep : r.merchantRep; // الطرف التاني
+  const rep = courierT ? r.courierRep : r.merchantRep;
   const hub = r.carrierRep;
   const items = r.items;
   const isDel = (x) => t !== 'settle' || x.outcome === 'delivered';
@@ -912,63 +903,92 @@ route('/record/:id', (id) => {
   const s = getSession();
   const back = s?.role === 'carrier' ? '#/carrier/hub' : s?.role === 'admin' ? '#/admin' : '#/merchant/records';
   const valid = fingerprint(recordPayload(r)) === r.fingerprint;
-  AFTER = () => drawQR('rec-qr', `${r.serial}|${r.fingerprint}`);
+  const autoPrint = PRINT_NEXT === r.id; PRINT_NEXT = '';
+  AFTER = async () => { await drawQR('rec-qr', `${r.serial}|${r.fingerprint}`); if (autoPrint) setTimeout(() => window.print(), 300); };
   const ex = r.extra || {};
-  const who = (p, org) => `${esc(p.name)}${p.nid ? ` (رقم قومي ${esc(p.nid)})` : ''}${org ? ` عن ${esc(org)}` : ''}`;
   const delivN = items.filter((x) => x.outcome === 'delivered').length;
   const retN = items.filter((x) => x.outcome === 'returned').length;
+  const nidTxt = (n) => n ? `<span dir="ltr">${esc(n)}</span>` : '(................................)';
+  const courierWho = `${esc(rep?.name || '')}، حامل بطاقة الرقم القومي رقم ${nidTxt(rep?.nid)}، بصفتي مندوب توزيع لدى شركة ${esc(c?.name)}`;
+  const who = (p, org) => `${esc(p.name)}${p.nid ? ` (رقم قومي ${esc(p.nid)})` : ''}${org ? ` عن ${esc(org)}` : ''}`;
 
-  const body = {
-    receive: `أقر أنا ${who(hub, c?.name)} بأنني استلمت من ${who(rep, m?.name)} عدد (${num(items.length)}) شحنة بحالتها الظاهرية الموضحة، وذلك على سبيل الأمانة لتوصيلها للعملاء المذكورين في البيان التالي وتحصيل المبالغ الموضحة قرين كل منها. وتلتزم شركة الشحن بتوصيل الشحنات، وتوريد مبالغ التحصيل للتاجر خلال (${num(r.terms.remitDays)}) أيام من التسليم للعميل، وإعادة ما لم يُسلَّم منها للتاجر، وتعويض التاجر عن الفقد أو التلف بقيمة الشحنة وبحد أقصى (${money(r.terms.compCap)}) للشحنة الواحدة.`,
-    return: `أقر أنا ${who(rep, m?.name)} بأنني استلمت من ${who(hub, c?.name)} عدد (${num(items.length)}) شحنة مرتجعة بحالتها الظاهرية الموضحة، طبقاً للبيان التالي. وبالتوقيع على هذا المحضر تنتهي مسؤولية شركة الشحن عن هذه الشحنات.`,
-    dispatch: `أقر أنا ${who(rep)} بأنني استلمت من ${who(hub, c?.name)} عدد (${num(items.length)}) طرد بحالة سليمة خالية من أي عيب ظاهر، وعدد (${num(ex.pos || 0)}) ماكينة دفع إلكتروني (POS)، وذلك على سبيل الأمانة، لتوصيل الطرود للعملاء المذكورين في البيان التالي وتحصيل المبالغ الموضحة قرين كل منها. وأتعهد بتوريد كامل المبالغ المحصّلة، وإعادة الطرود التي لم تُسلَّم والماكينات، إلى الشركة في نفس يوم التوزيع أو فور طلبها. وأقر بأن امتناعي عن الرد أو التوريد عند الطلب يعرّضني للمساءلة المدنية والجنائية، بما في ذلك المساءلة عن جريمة خيانة الأمانة.`,
-    settle: `أقر أنا ${who(hub, c?.name)} بأنني استلمت من مندوب التوزيع ${who(rep)} مبلغ (${money(ex.cashIn || 0)}) نقداً، وعدد (${num(retN)}) طرد مرتجع، وعدد (${num(ex.posBack || 0)}) ماكينة دفع إلكتروني، وذلك تسويةً لعهدته بموجب محضر الخروج رقم (${esc((ex.dispatchSerials || []).join('، '))}). وقد أفاد المندوب بتسليم عدد (${num(delivN)}) طرد للعملاء.${Number(ex.cashIn) > Number(ex.cashDue) ? ` وقد ورّد المندوب زيادة قدرها (${money(Number(ex.cashIn) - Number(ex.cashDue))}) عن المطلوب.` : ''}${Number(ex.shortage) > 0 ? ` ويُقر المندوب بوجود عجز في التوريد قدره (${money(ex.shortage)}) يلتزم بسداده للشركة.` : ' وبذلك تُخلى عهدة المندوب عن الطرود والمبالغ الواردة في هذا المحضر.'}`
+  const body = paper ? {
+    receive: `أقر أنا الموقّع أدناه، بصفتي ممثلاً عن شركة ${esc(c?.name)}، بأنني استلمت من ممثل ${esc(m?.name)} الموقّع أدناه عدد (${num(items.length)}) شحنة بحالتها الظاهرية السليمة، وذلك على سبيل الأمانة، لتوصيلها إلى العملاء المبينة أسماؤهم بالبيان التالي، وتحصيل المبالغ الموضحة قرين كل منها. وتلتزم الشركة بتوصيل الشحنات، وتوريد المبالغ المحصّلة إلى التاجر خلال مدة أقصاها (${num(r.terms.remitDays)}) أيام من تاريخ التسليم للعميل، ورد ما لم يتم تسليمه من شحنات، وتعويض التاجر عن الفقد أو التلف بقيمة الشحنة وبحد أقصى (${money(r.terms.compCap)}) للشحنة الواحدة.`,
+    return: `أقر أنا الموقّع أدناه، بصفتي ممثلاً عن ${esc(m?.name)}، بأنني استلمت من ممثل شركة ${esc(c?.name)} الموقّع أدناه عدد (${num(items.length)}) شحنة مرتجعة بحالتها الظاهرية الموضحة، طبقاً للبيان التالي، وبالتوقيع على هذا المحضر تبرأ ذمة الشركة من هذه الشحنات.`,
+    dispatch: `أقر أنا ${courierWho}، بأنني استلمت من ممثل الشركة الموقّع أدناه عدد (${num(items.length)}) طرد بحالة سليمة خالية من أي عيب ظاهر أو نقص، وعدد (${num(ex.pos || 0)}) ماكينة دفع إلكتروني (POS)، وذلك على سبيل الأمانة، لتوصيل الطرود إلى العملاء المبينة أسماؤهم بالبيان التالي، وتحصيل المبالغ الموضحة قرين كل منها. وأتعهد بتوريد كامل المبالغ المحصّلة، ورد الطرود التي لم يتم تسليمها والماكينات، إلى الشركة في ذات يوم التوزيع أو فور مطالبتي بها. وأقر بأن امتناعي عن الرد أو التوريد عند المطالبة يعرّضني للمساءلة المدنية والجنائية، بما في ذلك المساءلة عن جريمة خيانة الأمانة المؤثمة قانوناً.`,
+    settle: `أقر أنا الموقّع أدناه، بصفتي ممثلاً عن شركة ${esc(c?.name)}، بأنني استلمت من مندوب التوزيع / ${esc(rep?.name || '')}، حامل بطاقة الرقم القومي رقم ${nidTxt(rep?.nid)}، مبلغاً نقدياً قدره (${money(ex.cashIn || 0)})، وعدد (${num(retN)}) طرد مرتجع، وعدد (${num(ex.posBack || 0)}) ماكينة دفع إلكتروني، وذلك تسويةً لعهدته الثابتة بمحضر الخروج رقم (${esc((ex.dispatchSerials || []).join('، '))}). وقد أفاد المندوب بتسليم عدد (${num(delivN)}) طرد إلى العملاء.${Number(ex.cashIn) > Number(ex.cashDue) ? ` وقد ورّد المندوب مبلغاً زائداً قدره (${money(Number(ex.cashIn) - Number(ex.cashDue))}) عن المستحق.` : ''}${Number(ex.shortage) > 0 ? ` ويقر المندوب بوجود عجز في التوريد قدره (${money(ex.shortage)}) يلتزم بسداده للشركة فور المطالبة.` : ' وبذلك تُخلى عهدة المندوب من الطرود والمبالغ الواردة بهذا المحضر.'}`
+  }[t] : {
+    receive: `أقر أنا ${who(hub, c?.name)} بأنني استلمت من ${who(rep, m?.name)} عدد (${num(items.length)}) شحنة بحالتها الظاهرية الموضحة، وذلك على سبيل الأمانة لتوصيلها للعملاء المذكورين في البيان التالي وتحصيل المبالغ الموضحة قرين كل منها.`,
+    return: `أقر أنا ${who(rep, m?.name)} بأنني استلمت من ${who(hub, c?.name)} عدد (${num(items.length)}) شحنة مرتجعة بحالتها الظاهرية الموضحة، طبقاً للبيان التالي.`,
+    dispatch: `أقر أنا ${who(rep)} بأنني استلمت من ${who(hub, c?.name)} عدد (${num(items.length)}) طرد على سبيل الأمانة.`,
+    settle: `أقر أنا ${who(hub, c?.name)} بأنني استلمت من مندوب التوزيع ${who(rep)} مبلغ (${money(ex.cashIn || 0)}) نقداً تسويةً لعهدته.`
   }[t];
 
   const summary = t === 'settle'
-    ? [['اتسلمت للعملاء', num(delivN)], ['مرتجع', num(retN)], ['كاش مطلوب', money(cashT)], ['كاش اتورّد', money(ex.cashIn || 0)], ['عجز', money(ex.shortage || 0)], ['ماكينات رجعت', num(ex.posBack || 0)]]
-    : [['عدد الطرود', num(items.length)], ['تحصيل كاش', money(cashT)], ['تحصيل فيزا وغيره', money(nonCashT)], ['مدفوعة مسبقاً', num(prepaidN)], ...(t === 'dispatch' ? [['ماكينات POS', num(ex.pos || 0)]] : [])];
+    ? [['تم تسليمه للعملاء', num(delivN)], ['مرتجع', num(retN)], ['النقدية المستحقة', money(cashT)], ['النقدية الموردة', money(ex.cashIn || 0)], ['العجز', money(ex.shortage || 0)], ['ماكينات مردودة', num(ex.posBack || 0)]]
+    : [['عدد الطرود', num(items.length)], ['تحصيل نقدي', money(cashT)], ['تحصيل إلكتروني', money(nonCashT)], ['مدفوعة مسبقاً', num(prepaidN)], ...(t === 'dispatch' ? [['ماكينات POS', num(ex.pos || 0)]] : [])];
 
   const secondParty = courierT
-    ? `<div><small>الطرف الثاني (مندوب التوزيع)</small><b>${esc(rep.name)}</b>${rep.nid ? `<span>رقم قومي <span dir="ltr">${esc(rep.nid)}</span></span>` : ''}<span dir="ltr">${esc(cr.phone || '')}</span></div>`
+    ? `<div><small>الطرف الثاني (مندوب التوزيع)</small><b>${esc(rep?.name || '')}</b><span>الرقم القومي: ${nidTxt(rep?.nid)}</span><span dir="ltr">${esc(cr.phone || '')}</span></div>`
     : `<div><small>الطرف الثاني (التاجر)</small><b>${esc(m?.name)}</b><span dir="ltr">${esc(m?.phone)}</span></div>`;
-  const signs = [[rep, courierT ? 'مندوب التوزيع' : `عن ${m?.name}`], [hub, `عن ${c?.name}`]];
 
-  return `<div class="no-print btn-row" style="margin:0 0 14px"><button class="btn" data-act="print">اطبع المحضر</button><a class="btn ghost" href="${back}">رجوع</a></div>
+  // خانات التوقيع على الورق: [العنوان، الصفة، الاسم المطبوع، الرقم القومي المطبوع]
+  const sideCarrier = ['ممثل شركة الشحن', `ممثل شركة ${c?.name}`, '', ''];
+  const sideMerchant = ['ممثل التاجر', `ممثل ${m?.name}`, '', ''];
+  const sideCourier = ['مندوب التوزيع', 'مندوب توزيع', rep?.name || '', rep?.nid || ''];
+  const pair = { receive: [sideMerchant, sideCarrier], return: [sideCarrier, sideMerchant], dispatch: [sideCarrier, sideCourier], settle: [sideCourier, sideCarrier] }[t];
+  const signBlock = paper
+    ? `<section class="rd-paper-signs">${pair.map(([title, role, name, nid], i) => `<div class="ps">
+        <h4>${i === 0 ? 'الطرف المسلِّم' : 'الطرف المستلِم'} (${esc(title)})</h4>
+        <div class="ps-line"><span>الاسم:</span>${name ? `<b>${esc(name)}</b>` : BLANK}</div>
+        <div class="ps-line"><span>الصفة:</span><b>${esc(role)}</b></div>
+        <div class="ps-line"><span>الرقم القومي:</span>${nid ? `<b dir="ltr">${esc(nid)}</b>` : BLANK}</div>
+        <div class="ps-line"><span>التوقيع:</span>${BLANK}</div>
+        <div class="ps-line"><span>التاريخ:</span><b>&nbsp;&nbsp;&nbsp;&nbsp;/&nbsp;&nbsp;&nbsp;&nbsp;/ ٢٠&nbsp;&nbsp;&nbsp;&nbsp;</b></div>
+        <div class="ps-thumb">بصمة إبهام<br>اليد اليمنى</div>
+      </div>`).join('')}</section>`
+    : `<section class="rd-signs">${[[rep, courierT ? 'مندوب التوزيع' : `عن ${m?.name}`], [hub, `عن ${c?.name}`]].map(([p, l]) => `<div>
+        <small>${esc(l)}</small><b>${esc(p.name)}</b>${p.nid ? `<span dir="ltr">ر.ق ${esc(p.nid)}</span>` : ''}
+        <div class="sign-row"><img src="${p.sig}" alt="إمضاء ${esc(p.name)}"><span class="thumb">بصمة إبهام<br>اليد اليمنى</span></div></div>`).join('')}</section>`;
+
+  return `<div class="no-print btn-row" style="margin:0 0 14px"><button class="btn amber" data-act="print">اطبع المحضر</button><a class="btn ghost" href="${back}">رجوع</a></div>
+  ${paper ? '<p class="no-print muted small" style="margin:-4px 0 12px">اطبعه نسختين. كل طرف يكتب بياناته ويوقّع ويبصم في الخانة بتاعته، وياخد نسخة.</p>' : ''}
   <article class="record-doc">
     <header class="rd-head">
       <div><span class="logo-word">في طريقك</span><h1>${RECORD_TITLE[t]}</h1></div>
       <div class="rd-serial"><div id="rec-qr" class="rd-qr"></div><span>رقم المحضر</span><b dir="ltr">${esc(r.serial)}</b></div>
     </header>
-    <p class="rd-date">حُرر يوم ${fmtFull(r.createdAt)}، ${esc(c?.hubArea ? 'هب ' + c.hubArea : '')}</p>
+    <p class="rd-date">إنه في يوم ${fmtFull(r.createdAt)}، وبمقر ${esc(c?.hubArea ? 'هب ' + c.hubArea : 'الشركة')}، حُرر هذا المحضر بين كل من:</p>
     <section class="rd-parties">
       <div><small>الطرف الأول (شركة الشحن)</small><b>${esc(c?.name)}</b><span>${esc(c?.hubAddress)}</span><span dir="ltr">${esc(c?.phone)}</span></div>
       ${secondParty}
     </section>
     <section class="rd-summary">${summary.map(([l, v]) => `<div><span>${l}</span><b>${v}</b></div>`).join('')}</section>
+    <h3 class="rd-sub">الإقرار</h3>
     <p class="rd-body">${body}</p>
+    <h3 class="rd-sub">بيان الطرود</h3>
     <div class="table-wrap rd-table"><table>
-      <thead><tr><th>م</th><th>كود الشحنة</th><th>أوردر</th><th>المستلم</th><th>المنطقة</th><th>طريقة الدفع</th><th>التحصيل</th>${t === 'settle' ? '<th>النتيجة</th>' : ''}</tr></thead>
-      <tbody>${items.map((x, i) => `<tr><td class="num">${num(i + 1)}</td><td dir="ltr" style="text-align:right">${esc(x.code)}</td><td dir="ltr" style="text-align:right">${esc(x.ref || '—')}</td><td>${esc(x.recipient)}</td><td>${esc(x.zone)}</td><td>${Number(x.cod) > 0 ? payLabel(x.payMethod) : 'مدفوعة'}</td><td class="num">${Number(x.cod) > 0 ? money(x.cod) : '—'}</td>${t === 'settle' ? `<td>${x.outcome === 'delivered' ? 'اتسلمت' : 'مرتجع'}</td>` : ''}</tr>`).join('')}</tbody>
+      <thead><tr><th>م</th><th>رقم البوليصة</th><th>رقم الطلب</th><th>المرسل إليه</th><th>منطقة التسليم</th><th>طريقة الدفع</th><th>مبلغ التحصيل</th>${t === 'settle' ? '<th>النتيجة</th>' : ''}</tr></thead>
+      <tbody>${items.map((x, i) => `<tr><td class="num">${num(i + 1)}</td><td dir="ltr" style="text-align:right">${esc(x.code)}</td><td dir="ltr" style="text-align:right">${esc(x.ref || '—')}</td><td>${esc(x.recipient)}</td><td>${esc(x.zone)}</td><td>${Number(x.cod) > 0 ? payLabel(x.payMethod) : 'مدفوعة'}</td><td class="num">${Number(x.cod) > 0 ? money(x.cod) : '—'}</td>${t === 'settle' ? `<td>${x.outcome === 'delivered' ? 'تم التسليم' : 'مرتجع'}</td>` : ''}</tr>`).join('')}</tbody>
       <tfoot>
-        <tr><td colspan="${t === 'settle' ? 6 : 6}">إجمالي الكاش</td><td class="num">${money(cashT)}</td>${t === 'settle' ? '<td></td>' : ''}</tr>
-        <tr><td colspan="6">إجمالي فيزا وطرق تانية</td><td class="num">${money(nonCashT)}</td>${t === 'settle' ? '<td></td>' : ''}</tr>
-        <tr class="grand"><td colspan="6">الإجمالي الكلي (${num(items.length)} شحنة)</td><td class="num">${money(cashT + nonCashT)}</td>${t === 'settle' ? '<td></td>' : ''}</tr>
+        <tr><td colspan="6">إجمالي التحصيل النقدي</td><td class="num">${money(cashT)}</td>${t === 'settle' ? '<td></td>' : ''}</tr>
+        <tr><td colspan="6">إجمالي التحصيل الإلكتروني</td><td class="num">${money(nonCashT)}</td>${t === 'settle' ? '<td></td>' : ''}</tr>
+        <tr class="grand"><td colspan="6">الإجمالي الكلي (${num(items.length)} طرد)</td><td class="num">${money(cashT + nonCashT)}</td>${t === 'settle' ? '<td></td>' : ''}</tr>
       </tfoot>
     </table></div>
-    ${r.notes ? `<p class="rd-notes"><b>ملاحظات:</b> ${esc(r.notes)}</p>` : '<p class="rd-notes">لا توجد ملاحظات.</p>'}
-    <section class="rd-signs">
-      ${signs.map(([p, l]) => `<div>
-        <small>${esc(l)}</small><b>${esc(p.name)}</b>${p.nid ? `<span dir="ltr">ر.ق ${esc(p.nid)}</span>` : ''}
-        <div class="sign-row"><img src="${p.sig}" alt="إمضاء ${esc(p.name)}"><span class="thumb">بصمة إبهام<br>اليد اليمنى</span></div></div>`).join('')}
-    </section>
+    <div class="rd-notes"><b>ملاحظات:</b> ${r.notes ? esc(r.notes) : (paper ? `${BLANK}${BLANK}` : 'لا توجد.')}</div>
+    ${paper ? '<p class="rd-body rd-close">ويقر الطرفان الموقّعان أدناه بصحة كافة البيانات الواردة بهذا المحضر، وبمطابقة الطرود والمبالغ المذكورة به لما تم تسليمه واستلامه فعلياً. وقد حُرر هذا المحضر من نسختين، بيد كل طرف نسخة للعمل بموجبها عند اللزوم.</p>' : ''}
+    ${signBlock}
     <footer class="rd-foot">
-      <span>بصمة المحضر: <b dir="ltr">${esc(r.fingerprint)}</b> ${valid ? '<em class="ok">سليم، ما اتعدلش بعد الإمضاء</em>' : '<em class="bad">المحتوى اتغيّر بعد الإمضاء</em>'}</span>
-      <span>اتعمل إلكترونياً على منصة في طريقك. المنصة وسيط وليست طرفاً في التعاقد.</span>
+      <span>رقم التحقق: <b dir="ltr">${esc(r.fingerprint)}</b> <span class="no-print">${valid ? '<em class="ok">البيانات ما اتعدلتش بعد الاعتماد</em>' : '<em class="bad">البيانات اتغيّرت بعد الاعتماد</em>'}</span></span>
+      <span>صادر إلكترونياً من منصة في طريقك، والمنصة وسيط وليست طرفاً في هذا المحضر.</span>
     </footer>
   </article>`;
 });
 function recordPayload(r) {
+  if (r.signMode === 'paper') {
+    return JSON.stringify(['paper', r.serial, r.type, r.carrierId, r.merchantId, r.courierId || '', r.createdAt, r.items, r.terms, r.notes, r.extra || {}, r.courierRep || null]);
+  }
   const rep = r.merchantRep || r.courierRep;
   const base = [r.serial, r.type, r.carrierId, r.merchantId, r.createdAt, r.items, r.terms, r.notes,
     rep.name, rep.nid, rep.sig.length, r.carrierRep.name, r.carrierRep.nid, r.carrierRep.sig.length];
@@ -1218,9 +1238,6 @@ document.addEventListener('submit', (e) => {
     const t = HUB.type;
     const list = hubList(s.id).filter((b) => HUB.selected.includes(b.id));
     if (!list.length) { toast('حدد شحنة واحدة على الأقل'); return; }
-    const sa = document.getElementById('sig-a'), sb = document.getElementById('sig-b');
-    if (sa?.dataset.signed !== '1') { toast(isCourierType(t) ? 'ناقص إمضاء المندوب' : 'ناقص إمضاء التاجر'); return; }
-    if (sb?.dataset.signed !== '1') { toast('ناقص إمضاء مسؤول الهب'); return; }
     const c = carrier(s.id);
     const no = DB.records.filter((r) => r.carrierId === s.id).length + 1;
     const createdAt = new Date().toISOString();
@@ -1229,12 +1246,11 @@ document.addEventListener('submit', (e) => {
     const r = {
       id: uid('rec'), no, serial: `${RECORD_PREFIX[t]}-${createdAt.slice(0, 10).replace(/-/g, '')}-${String(no).padStart(4, '0')}-${c.id.replace(/[^a-z0-9]/gi, '').slice(-3).toUpperCase()}`,
       type: t, carrierId: s.id, merchantId: isCourierType(t) ? '' : HUB.partyId, bookingIds: list.map((b) => b.id), createdAt,
-      items, terms: { remitDays: c.remitDays, compCap: c.compCap }, notes: (v.notes || '').trim(),
-      carrierRep: { name: v.bName.trim(), nid: (v.bNid || '').trim(), sig: sb.toDataURL('image/png') }
+      items, terms: { remitDays: c.remitDays, compCap: c.compCap }, notes: (v.notes || '').trim(), signMode: 'paper'
     };
-    const aRep = { name: v.aName.trim(), nid: (v.aNid || '').trim(), sig: sa.toDataURL('image/png') };
     if (isCourierType(t)) {
-      r.courierId = HUB.partyId; r.courierRep = aRep;
+      const crp = courierOf(s.id, HUB.partyId);
+      r.courierId = HUB.partyId; r.courierRep = { name: crp?.name || '', nid: crp?.nid || '' };
       if (t === 'dispatch') r.extra = { pos: Number(v.pos || 0) };
       else {
         const due = list.filter((b) => settleOutcome(b) === 'delivered' && isCash(b)).reduce((a, b) => a + Number(b.cod), 0);
@@ -1242,11 +1258,6 @@ document.addEventListener('submit', (e) => {
         r.extra = { cashDue: due, cashIn, shortage: Math.max(0, Math.round((due - cashIn) * 100) / 100), posBack: Number(v.posBack || 0),
           dispatchSerials: [...new Set(list.map((b) => record(b.dispatchRecordId)?.serial).filter(Boolean))] };
       }
-      // نحفظ الرقم القومي للمندوب لو كان فاضي
-      const cr = courierOf(s.id, HUB.partyId);
-      if (cr && !cr.nid && aRep.nid) cr.nid = aRep.nid;
-    } else {
-      r.merchantRep = aRep;
     }
     r.fingerprint = fingerprint(recordPayload(r));
     DB.records.push(r);
@@ -1258,7 +1269,8 @@ document.addEventListener('submit', (e) => {
     });
     save();
     HUB.selected = []; HUB.outcome = {};
-    toast('المحضر اتعمل واتحفظ');
+    toast('المحضر اتعمل. اطبعه نسختين');
+    PRINT_NEXT = r.id;
     go('/record/' + r.id);
     return;
   }
