@@ -64,7 +64,7 @@ const RECORD_PREFIX = { receive: 'RC', return: 'RT', dispatch: 'DS', settle: 'ST
 const isCash = (b) => Number(b.cod) > 0 && b.payMethod === 'cash';
 const isNonCash = (b) => Number(b.cod) > 0 && b.payMethod !== 'cash';
 
-const STORE_KEY = 'fitariak_v2';
+const STORE_KEY = 'fitariak_v3';
 const SESSION_KEY = 'fitariak_session';
 
 // ---------- أيقونات ----------
@@ -205,6 +205,34 @@ function seed() {
   addB('off_1', 'mer_b', 'ياسمين عادل', 'مدينة نصر', 'pending', 410, 'wallet');
   addB('off_1', 'mer_b', 'سلمى رضا', 'مدينة نصر', 'accepted', 175, 'cash');
   addB('off_1', 'mer_b', 'نهى كمال', 'مدينة نصر', 'pending', 330, 'instapay');
+
+  // تاريخ شغل قديم عشان يبان سكور لكل شركة شحن
+  const profiles = { car_a: { n: 24, late: 2, codLate: 3, rej: 1, stars: [5, 5, 4] }, car_b: { n: 18, late: 5, codLate: 7, rej: 4, stars: [3, 3, 4] }, car_c: { n: 22, late: 1, codLate: 1, rej: 0, stars: [5, 5, 5] } };
+  const names = ['أحمد', 'منى', 'كريم', 'هالة', 'عمر', 'سارة', 'يوسف', 'ليلى', 'طارق', 'نور'];
+  Object.entries(profiles).forEach(([cid, pr], ci) => {
+    const c = [c1, c2, c3][ci];
+    for (let d = 1; d <= 3; d++) {
+      const date = ymd(addDays(today, -d - 9));
+      const po = mk(`past_${cid}_${d}`, cid, date, offers.find((o) => o.carrierId === cid).zones, '12:00', '18:00', 12, 40, new Date(date + 'T09:00').toISOString(), 5, 25);
+      po.active = false; offers.push(po);
+    }
+    for (let i = 0; i < pr.n + pr.rej; i++) {
+      const po = offers.find((o) => o.id === `past_${cid}_${(i % 3) + 1}`);
+      const rejected = i >= pr.n;
+      const late = i < pr.late, codLate = i < pr.codLate;
+      const dAt = new Date(po.date + (late ? 'T11:00' : 'T15:00')); if (late) dAt.setDate(dAt.getDate() + 1);
+      const cod = i % 4 === 0 ? 0 : 150 + (i * 37) % 400;
+      const conf = new Date(dAt.getTime() + (codLate ? c.remitDays + 3 : Math.max(0, c.remitDays - 1)) * 864e5);
+      bookings.push({
+        id: uid('bk'), code: trackingCode(), ref: `OLD-${cid}-${i}`, offerId: po.id, carrierId: cid, merchantId: i % 2 ? 'mer_a' : 'mer_b',
+        recipient: names[i % names.length], phone: '01200000000', zone: po.zones[i % po.zones.length], address: 'عنوان قديم', cod, payMethod: 'cash', weight: 1, desc: 'طلب قديم', price: 40,
+        status: rejected ? 'rejected' : 'delivered', deliveredAt: rejected ? undefined : dAt.toISOString(),
+        remitConfirmedAt: !rejected && cod > 0 && conf < now() ? conf.toISOString() : undefined,
+        rating: !rejected && i % 2 === 0 ? { sla: late ? 2 : pr.stars[0], cod: codLate ? 2 : pr.stars[1], rel: pr.stars[2] } : undefined,
+        history: [{ status: rejected ? 'rejected' : 'delivered', at: rejected ? po.createdAt : dAt.toISOString() }], createdAt: new Date(po.date + 'T08:00').toISOString()
+      });
+    }
+  });
   return { settings: { commission: 5, minFee: 2 }, carriers: [c1, c2, c3], merchants: [m1, m2], offers, bookings, records: [] };
 }
 function migrate(db) {
@@ -238,6 +266,53 @@ function remaining(o) { return Math.max(0, o.capacity - usedSlots(o.id)); }
 function isOpen(o) { return o.active && now() < new Date(o.cutoffAt) && remaining(o) > 0; }
 function payMethodsOf(c) { return Object.keys(PAY).filter((k) => c?.payments?.[k]?.on); }
 function payLabel(k) { return k === PREPAID ? 'مدفوع مسبقاً' : PAY[k] || k; }
+// ---------- تقييم شركات الشحن ----------
+// السكور من ١٠٠ = ٤٠٪ الالتزام بالمعاد + ٣٥٪ تحويل فلوس التحصيل + ٢٥٪ المصداقية في إتاحة المكان
+// كل جزء = ٧٠٪ من بيانات السيستم + ٣٠٪ من تقييم التجار
+const SCORE = { weights: { sla: 0.4, cod: 0.35, rel: 0.25 }, sys: 0.7, rating: 0.3, minDelivered: 10, newScore: 80 };
+const SCORE_LABEL = { sla: 'الالتزام بالمعاد', cod: 'تحويل الفلوس', rel: 'مصداقية المساحات' };
+const statusAt = (b, st) => (b.history || []).slice().reverse().find((h) => h.status === st)?.at;
+const deliveredAt = (b) => b.deliveredAt || statusAt(b, 'delivered');
+function remitDue(b) {
+  const d = deliveredAt(b); const c = carrier(b.carrierId);
+  return d ? new Date(new Date(d).getTime() + (Number(c?.remitDays ?? 7) * 864e5)) : null;
+}
+function carrierScore(cid) {
+  const bs = DB.bookings.filter((b) => b.carrierId === cid);
+  const delivered = bs.filter((b) => b.status === 'delivered');
+  // الالتزام بالمعاد: اتسلمت في يوم التوصيل أو قبله
+  const onTime = delivered.filter((b) => { const d = deliveredAt(b), o = offer(b.offerId); return d && o && ymd(new Date(d)) <= o.date; }).length;
+  const slaSys = delivered.length ? (onTime / delivered.length) * 100 : null;
+  // التحويل: الشحنات اللي معاد تحويلها جه، أو التاجر أكّد استلامها
+  const codDue = delivered.filter((b) => Number(b.cod) > 0 && (b.remitConfirmedAt || (remitDue(b) && remitDue(b) < now())));
+  const codOk = codDue.filter((b) => b.remitConfirmedAt && new Date(b.remitConfirmedAt) <= new Date(remitDue(b).getTime() + 12 * 36e5)).length;
+  const codSys = codDue.length ? (codOk / codDue.length) * 100 : null;
+  // المصداقية: الحجوزات اللي اتقبلت مقابل اللي اترفضت
+  const rejected = bs.filter((b) => b.status === 'rejected').length;
+  const accepted = bs.filter((b) => !['pending', 'rejected', 'cancelled'].includes(b.status)).length;
+  const relSys = accepted + rejected ? (accepted / (accepted + rejected)) * 100 : null;
+  // تقييم التجار (١ لـ ٥ نجوم)
+  const rated = bs.filter((b) => b.rating);
+  const avg = (k) => { const xs = rated.map((b) => b.rating[k]).filter(Boolean); return xs.length ? ((xs.reduce((a, x) => a + x, 0) / xs.length - 1) / 4) * 100 : null; };
+  const mix = (sys, rt) => (sys == null && rt == null ? null : sys == null ? rt : rt == null ? sys : SCORE.sys * sys + SCORE.rating * rt);
+  const parts = { sla: mix(slaSys, avg('sla')), cod: mix(codSys, avg('cod')), rel: mix(relSys, avg('rel')) };
+  let wsum = 0, total = 0;
+  Object.entries(parts).forEach(([k, v]) => { if (v != null) { total += v * SCORE.weights[k]; wsum += SCORE.weights[k]; } });
+  const overall = wsum ? Math.round(total / wsum) : null;
+  const isNew = delivered.length < SCORE.minDelivered || overall == null;
+  const stars = rated.length ? rated.reduce((a, b) => a + (b.rating.sla + b.rating.cod + b.rating.rel) / 3, 0) / rated.length : null;
+  return { overall, isNew, rank: isNew ? SCORE.newScore : overall, parts: Object.fromEntries(Object.entries(parts).map(([k, v]) => [k, v == null ? null : Math.round(v)])),
+    delivered: delivered.length, ratings: rated.length, stars, onTime, codDue: codDue.length, codOk, rejected, accepted };
+}
+function scoreTone(v) { return v == null ? '' : v >= 90 ? 'great' : v >= 75 ? 'good' : 'weak'; }
+function scoreWord(v) { return v >= 90 ? 'ممتاز' : v >= 75 ? 'كويس' : 'محتاج تحسين'; }
+function scoreBadge(cid, detail = true) {
+  const sc = carrierScore(cid);
+  if (sc.isNew) return `<div class="score new"><b>جديد</b><span>أقل من ${num(SCORE.minDelivered)} شحنات متسلّمة</span></div>`;
+  return `<div class="score ${scoreTone(sc.overall)}"><b>${num(sc.overall)}</b><span>${scoreWord(sc.overall)}${sc.ratings ? `، ${num(sc.ratings)} تقييم` : ''}</span></div>
+    ${detail ? `<div class="score-parts">${Object.keys(SCORE_LABEL).map((k) => sc.parts[k] == null ? '' : `<span class="${scoreTone(sc.parts[k])}">${SCORE_LABEL[k]} <b>${num(sc.parts[k])}</b></span>`).join('')}</div>` : ''}`;
+}
+
 function canBook(o, { zone, weight, cod, payMethod }) {
   if (!o.active) return 'العرض ده اتوقف';
   if (now() >= new Date(o.cutoffAt)) return 'معاد الحجز على العربية دي خلص';
@@ -248,7 +323,7 @@ function canBook(o, { zone, weight, cod, payMethod }) {
   return null;
 }
 function canCancel(b) { const o = offer(b.offerId); return ['pending', 'accepted'].includes(b.status) && o && now() < new Date(o.cutoffAt); }
-function setStatus(b, status) { b.status = status; b.history.push({ status, at: new Date().toISOString() }); }
+function setStatus(b, status) { const at = new Date().toISOString(); b.status = status; b.history.push({ status, at }); if (status === 'delivered') b.deliveredAt = at; }
 function feeFor(price) { return Math.max((price * DB.settings.commission) / 100, Number(DB.settings.minFee || 0)); }
 function commissionOf(b) { return b.status === 'delivered' ? feeFor(b.price) : 0; }
 
@@ -409,6 +484,7 @@ function tripCard(o, { cta = '', footExtra = '' } = {}) {
       <span>${IC.shield}تعويض لحد ${money(c?.compCap)}</span>
       <span>${IC.clock}تحويل فلوسك خلال ${num(c?.remitDays)} ${c?.remitDays === 1 ? 'يوم' : 'أيام'}</span>
     </div>
+    <div class="score-row">${scoreBadge(o.carrierId)}</div>
     ${payChips(c)}
     <div class="trip-foot">
       <div><div class="carrier-name">${esc(c?.name)}</div><div class="countdown ${tl.urgent ? 'urgent' : ''}">${tl.text}</div></div>
@@ -629,6 +705,7 @@ route('/carrier/bookings', () => {
       <div class="muted small">${esc(b.address)}</div>
       <div class="trip-facts" style="padding:8px 0 0"><span>${IC.wallet}${codLine(b)}</span><span>${IC.weight}${num(b.weight)} كجم</span><span>سعر الشحن ${money(b.price)}</span></div>
       ${tracker(b)}
+      ${b.status === 'delivered' && Number(b.cod) > 0 ? `<div class="remit ${b.remitConfirmedAt ? 'ok' : remitDue(b) < now() ? 'late' : ''}"><span>${b.remitConfirmedAt ? `التاجر أكّد استلام ${money(b.cod)}` : b.remitSentAt ? `سجّلت التحويل، ومستنيين التاجر يأكد` : `حوّل ${money(b.cod)} للتاجر قبل ${fmtDT(remitDue(b).toISOString())}`}</span>${!b.remitConfirmedAt && !b.remitSentAt ? `<button class="btn sm" data-act="remit-sent" data-id="${b.id}">حوّلت الفلوس</button>` : ''}</div>` : ''}
       ${b.courierId ? `<div class="muted small" style="margin-top:6px">مع المندوب ${esc(courierOf(b.carrierId, b.courierId)?.name)}</div>` : ''}
       ${b.status === 'accepted' ? `<div class="btn-row"><button class="btn sm" data-act="go-hub" data-type="receive">استلمها بمحضر في الهب</button></div>` : ''}
       ${b.status === 'handed_over' ? `<div class="btn-row"><button class="btn sm" data-act="go-hub" data-type="dispatch">طلّعها مع مندوب بمحضر خروج</button></div>` : ''}
@@ -643,7 +720,16 @@ route('/carrier/account', () => {
   const c = carrier(s.id);
   c.payments = c.payments || defaultPayments(['cash']);
   c.remitVia = c.remitVia || [];
+  const sc = carrierScore(c.id);
+  const scorePanel = `<section class="panel score-panel">
+    <div class="sp-head"><div><h3>تقييمك عند التجار</h3><p class="muted small">التجار بيشوفوا السكور ده، والرحلات بتترتب بيه. كل ما يعلى، رحلاتك بتظهر الأول.</p></div>${scoreBadge(c.id, false)}</div>
+    <div class="sp-grid">
+      ${[['sla', `${num(sc.onTime)} من ${num(sc.delivered)} شحنة اتسلمت في يومها`], ['cod', `${num(sc.codOk)} من ${num(sc.codDue)} تحويل وصل التاجر في معاده`], ['rel', `${num(sc.accepted)} حجز اتقبل و${num(sc.rejected)} اترفض`]].map(([k, t]) => `<div class="sp-item"><span>${SCORE_LABEL[k]} (${num(SCORE.weights[k] * 100)}٪)</span><b class="${scoreTone(sc.parts[k])}">${sc.parts[k] == null ? '—' : num(sc.parts[k])}</b><small>${t}</small></div>`).join('')}
+    </div>
+    <p class="muted small" style="margin:8px 0 0">${sc.stars ? `متوسط تقييم التجار ${sc.stars.toLocaleString('ar-EG', { maximumFractionDigits: 1 })} من ٥ (${num(sc.ratings)} تقييم). ` : ''}كل جزء ٧٠٪ من بيانات السيستم و٣٠٪ من تقييم التجار.</p>
+  </section>`;
   return `<div class="page-head"><h1>حسابي</h1><p class="lead">بيانات شركتك، وطرق التحصيل اللي المندوب بتاعك بيقبلها، وإزاي بتحوّل الفلوس للتاجر. التاجر بيشوف ده قبل ما يحجز.</p></div>
+  ${scorePanel}
   <form class="panel" data-form="account">
     <div class="form-section" style="margin-top:0">بيانات الشركة</div>
     <div class="form-grid">
@@ -831,7 +917,7 @@ function recordList(records) {
 }
 
 // ---------- التاجر ----------
-let FILTER = { zone: '', day: '', pay: '' };
+let FILTER = { zone: '', day: '', pay: '', sort: 'score' };
 route('/merchant', () => {
   const s = requireRole('merchant'); if (!s) return '';
   const days = [['', 'أي يوم'], [ymd(now()), 'النهارده'], [ymd(addDays(now(), 1)), 'بكرة'], [ymd(addDays(now(), 2)), 'بعد بكرة']];
@@ -839,7 +925,12 @@ route('/merchant', () => {
     .filter((o) => !FILTER.zone || o.zones.includes(FILTER.zone))
     .filter((o) => !FILTER.day || o.date === FILTER.day)
     .filter((o) => !FILTER.pay || payMethodsOf(carrier(o.carrierId)).includes(FILTER.pay))
-    .sort((a, b) => a.date.localeCompare(b.date) || a.price - b.price);
+    .sort((a, b) => {
+      const pa = Math.min(...a.zones.map((z) => priceFor(a, z))), pb = Math.min(...b.zones.map((z) => priceFor(b, z)));
+      if (FILTER.sort === 'price') return pa - pb || a.date.localeCompare(b.date);
+      if (FILTER.sort === 'date') return a.date.localeCompare(b.date) || pa - pb;
+      return carrierScore(b.carrierId).rank - carrierScore(a.carrierId).rank || a.date.localeCompare(b.date) || pa - pb;
+    });
   return `<div class="page-head"><h1>رايح فين؟</h1><p class="lead">اختار المنطقة واليوم، وشوف العربيات الطالعة اللي فيها مكان.</p></div>
   <form data-form="filter">
     <div class="filter-label">اليوم</div>
@@ -849,7 +940,8 @@ route('/merchant', () => {
     <div class="filter-label">العميل هيدفع إزاي؟</div>
     <div class="chips"><label class="chip"><input type="radio" name="pay" value="" ${!FILTER.pay ? 'checked' : ''}><span>أي طريقة</span></label>${Object.keys(PAY).map((k) => `<label class="chip"><input type="radio" name="pay" value="${k}" ${FILTER.pay === k ? 'checked' : ''}><span>${PAY[k]}</span></label>`).join('')}</div>
   </form>
-  <h2>${offers.length ? `${num(offers.length)} ${offers.length === 1 ? 'عربية طالعة' : 'عربيات طالعة'}` : ''}</h2>
+  <div class="list-head"><h2>${offers.length ? `${num(offers.length)} ${offers.length === 1 ? 'عربية طالعة' : 'عربيات طالعة'}` : ''}</h2>
+    ${offers.length ? `<div class="sort-row" role="group" aria-label="ترتيب">${[['score', 'الأعلى تقييماً'], ['price', 'الأرخص'], ['date', 'الأقرب']].map(([k, l]) => `<button class="${FILTER.sort === k ? 'on' : ''}" data-act="sort" data-v="${k}">${l}</button>`).join('')}</div>` : ''}</div>
   ${offers.length ? offers.map((o) => tripCard(o, { cta: `<a class="btn amber sm" href="#/merchant/book/${o.id}">احجز مكان</a>` })).join('')
     : emptyState('مفيش عربيات طالعة بالاختيار ده', 'جرّب يوم تاني، أو منطقة قريبة، أو طريقة تحصيل تانية.', '<button class="btn ghost" data-act="clear-filter">شوف كل العربيات</button>')}`;
 });
@@ -912,6 +1004,7 @@ route('/merchant/bookings', () => {
       ${tracker(b)}
       ${b.status === 'pending' ? '<div class="muted small">مستنيين شركة الشحن توافق. عنوان الهب هيظهر لك أول ما توافق.</div>' : ''}
       ${b.status === 'accepted' ? `<div class="reveal"><b>سلّم الشحنة في: ${esc(c?.hubAddress)}</b>قبل ${o ? fmtDT(o.cutoffAt) : ''}، وتليفون الهب ${esc(c?.phone)}. هتمضي على محضر استلام هناك.</div>` : ''}
+      ${b.status === 'delivered' ? merchantAfterDelivery(b) : ''}
       <div class="btn-row">
         ${revealed ? `<a class="btn sm ghost" href="#/waybill/${b.id}">البوليصة</a>` : ''}
         ${rec ? `<a class="btn sm ghost" href="#/record/${rec.id}">محضر الاستلام</a>` : ''}
@@ -920,6 +1013,31 @@ route('/merchant/bookings', () => {
     </article>`;
   }).join('') : emptyState('لسه ما حجزتش أي شحنة', 'دوّر على عربية طالعة للمنطقة اللي عايزها واحجز فيها.', '<a class="btn amber" href="#/merchant">دوّر على عربية</a>')}`;
 });
+
+function merchantAfterDelivery(b) {
+  let out = '';
+  if (Number(b.cod) > 0) {
+    const due = remitDue(b);
+    if (b.remitConfirmedAt) out += `<div class="remit ok">${IC.check}<span>أكّدت إن فلوس التحصيل (${money(b.cod)}) وصلتك ${fmtDT(b.remitConfirmedAt)}</span></div>`;
+    else {
+      const late = due && due < now();
+      out += `<div class="remit ${late ? 'late' : ''}"><span>${b.remitSentAt ? `شركة الشحن بتقول إنها حوّلت ${money(b.cod)} ${fmtDT(b.remitSentAt)}. ` : ''}${late ? `معاد تحويل فلوس التحصيل عدّى (كان ${fmtDT(due.toISOString())})` : `المفروض فلوس التحصيل (${money(b.cod)}) توصلك قبل ${due ? fmtDT(due.toISOString()) : ''}`}</span>
+        <button class="btn sm" data-act="remit-confirm" data-id="${b.id}">وصلتني الفلوس</button></div>`;
+    }
+  }
+  if (b.rating) {
+    out += `<div class="rated">تقييمك: ${Object.keys(SCORE_LABEL).map((k) => `${SCORE_LABEL[k]} ${'★'.repeat(b.rating[k])}<span class="dim">${'★'.repeat(5 - b.rating[k])}</span>`).join('، ')}</div>`;
+  } else if (!Number(b.cod) || b.remitConfirmedAt || (remitDue(b) && remitDue(b) < now())) {
+    out += `<form class="rate" data-form="rate" data-id="${b.id}">
+      <b>قيّم ${esc(carrier(b.carrierId)?.name)} في الشحنة دي</b>
+      ${Object.keys(SCORE_LABEL).filter((k) => k !== 'cod' || Number(b.cod) > 0).map((k) => `<div class="rate-row"><span>${SCORE_LABEL[k]}</span><span class="stars" role="radiogroup" aria-label="${SCORE_LABEL[k]}">${[5, 4, 3, 2, 1].map((n) => `<input type="radio" id="r-${b.id}-${k}-${n}" name="${k}" value="${n}" required><label for="r-${b.id}-${k}-${n}" title="${n} من ٥">★</label>`).join('')}</span></div>`).join('')}
+      <button class="btn sm">ابعت التقييم</button>
+    </form>`;
+  } else {
+    out += '<div class="muted small">هتقدر تقيّم شركة الشحن بعد ما فلوس التحصيل توصلك أو معادها يعدّي.</div>';
+  }
+  return out;
+}
 
 route('/merchant/records', () => {
   const s = requireRole('merchant'); if (!s) return '';
@@ -1100,8 +1218,8 @@ route('/admin', () => {
   </form>
   <h2>حسب شركة الشحن</h2>
   <div class="table-wrap"><table>
-    <thead><tr><th>شركة الشحن</th><th>حجوزات</th><th>اتسلمت</th><th>قيمة الشحن</th><th>العمولة</th><th>طرق التحصيل</th></tr></thead>
-    <tbody>${byCarrier.map((r) => `<tr><td>${esc(r.c.name)}</td><td class="num">${num(r.total)}</td><td class="num">${num(r.del)}</td><td class="num">${money(r.gmv)}</td><td class="num">${money(r.comm)}</td><td>${num(payMethodsOf(r.c).length)}</td></tr>`).join('')}</tbody>
+    <thead><tr><th>شركة الشحن</th><th>حجوزات</th><th>اتسلمت</th><th>قيمة الشحن</th><th>العمولة</th><th>التقييم</th></tr></thead>
+    <tbody>${byCarrier.map((r) => `<tr><td>${esc(r.c.name)}</td><td class="num">${num(r.total)}</td><td class="num">${num(r.del)}</td><td class="num">${money(r.gmv)}</td><td class="num">${money(r.comm)}</td><td>${(() => { const sc = carrierScore(r.c.id); return sc.isNew ? 'جديد' : `<b class="${scoreTone(sc.overall)}">${num(sc.overall)}</b>`; })()}</td></tr>`).join('')}</tbody>
   </table></div>
   <h2>المحاضر</h2>
   ${DB.records.length ? recordList(DB.records.slice().reverse()) : '<p class="muted">لسه ما فيش محاضر.</p>'}
@@ -1120,8 +1238,9 @@ document.addEventListener('click', (e) => {
   const s = getSession();
   if (act === 'logout') { setSession(null); go('/'); return; }
   if (act === 'login') { setSession({ role: el.dataset.role, id: el.dataset.id || 'admin' }); HUB = { type: 'receive', merchantId: '', selected: [] }; go('/' + el.dataset.role); return; }
-  if (act === 'reset') { e.preventDefault(); DB = seed(); save(); setSession(null); FILTER = { zone: '', day: '', pay: '' }; toast('رجعنا للبيانات التجريبية'); go('/'); return; }
-  if (act === 'clear-filter') { FILTER = { zone: '', day: '', pay: '' }; render(); return; }
+  if (act === 'reset') { e.preventDefault(); DB = seed(); save(); setSession(null); FILTER = { zone: '', day: '', pay: '', sort: 'score' }; toast('رجعنا للبيانات التجريبية'); go('/'); return; }
+  if (act === 'clear-filter') { FILTER = { zone: '', day: '', pay: '', sort: FILTER.sort }; render(); return; }
+  if (act === 'sort') { FILTER.sort = el.dataset.v; render(true); return; }
   if (act === 'close-scan') { closeScanner(); return; }
   if (act === 'step') {
     const inp = document.getElementById(el.dataset.target);
@@ -1138,6 +1257,16 @@ document.addEventListener('click', (e) => {
     else if (act === 'sug-accept-all') { tripSuggestions(o).forEach((x) => apply(x.zone, x.price)); toast('الأسعار المقترحة اتطبقت'); }
     else { o.dismissed[`${el.dataset.zone}|${el.dataset.mult}`] = true; toast('رفضت الاقتراح، والسعر زي ما هو'); }
     save(); render(true);
+    return;
+  }
+  if (act === 'remit-confirm') {
+    const b = booking(el.dataset.id);
+    if (b && s?.role === 'merchant' && b.merchantId === s.id) { b.remitConfirmedAt = new Date().toISOString(); save(); toast('اتسجل إن الفلوس وصلتك'); render(true); }
+    return;
+  }
+  if (act === 'remit-sent') {
+    const b = booking(el.dataset.id);
+    if (b && s?.role === 'carrier' && b.carrierId === s.id) { b.remitSentAt = new Date().toISOString(); save(); toast('اتسجل التحويل، ومستنيين التاجر يأكد'); render(true); }
     return;
   }
   if (act === 'toggle-sugg') {
@@ -1263,7 +1392,7 @@ document.addEventListener('change', (e) => {
   const f = e.target.closest('form[data-form="filter"]');
   if (!f) return;
   const fd = new FormData(f);
-  FILTER = { zone: fd.get('zone') || '', day: fd.get('day') || '', pay: fd.get('pay') || '' };
+  FILTER = { zone: fd.get('zone') || '', day: fd.get('day') || '', pay: fd.get('pay') || '', sort: FILTER.sort };
   render(true);
 });
 
@@ -1400,6 +1529,14 @@ document.addEventListener('submit', (e) => {
     toast('المحضر اتعمل. اطبعه نسختين');
     PRINT_NEXT = r.id;
     go('/record/' + r.id);
+    return;
+  }
+
+  if (kind === 'rate') {
+    const b = booking(f.dataset.id);
+    if (!b || s?.role !== 'merchant' || b.merchantId !== s.id || b.rating) return;
+    b.rating = { sla: Number(v.sla), cod: Number(v.cod || v.sla), rel: Number(v.rel), at: new Date().toISOString() };
+    save(); toast('شكراً، التقييم اتسجل'); render(true);
     return;
   }
 
