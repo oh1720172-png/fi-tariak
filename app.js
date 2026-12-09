@@ -201,10 +201,16 @@ function seed() {
   c1.couriers = [{ id: 'cr_1', name: 'سيد أحمد', phone: '01055500011', nid: '' }, { id: 'cr_2', name: 'محمود فتحي', phone: '01055500012', nid: '' }];
   c2.couriers = [{ id: 'cr_3', name: 'حسن علي', phone: '01055500021', nid: '' }];
   c3.couriers = [{ id: 'cr_4', name: 'عمرو خالد', phone: '01055500031', nid: '' }];
-  return { settings: { commission: 12 }, carriers: [c1, c2, c3], merchants: [m1, m2], offers, bookings, records: [] };
+  addB('off_1', 'mer_b', 'دينا فؤاد', 'مدينة نصر', 'accepted', 260, 'cash');
+  addB('off_1', 'mer_b', 'ياسمين عادل', 'مدينة نصر', 'pending', 410, 'wallet');
+  addB('off_1', 'mer_b', 'سلمى رضا', 'مدينة نصر', 'accepted', 175, 'cash');
+  addB('off_1', 'mer_b', 'نهى كمال', 'مدينة نصر', 'pending', 330, 'instapay');
+  return { settings: { commission: 5, minFee: 2 }, carriers: [c1, c2, c3], merchants: [m1, m2], offers, bookings, records: [] };
 }
 function migrate(db) {
   db.records = db.records || [];
+  db.settings = db.settings || {};
+  if (db.settings.minFee === undefined) { db.settings.minFee = 2; if (db.settings.commission === 12) db.settings.commission = 5; }
   db.carriers.forEach((c) => { c.couriers = c.couriers || []; });
   return db;
 }
@@ -243,7 +249,57 @@ function canBook(o, { zone, weight, cod, payMethod }) {
 }
 function canCancel(b) { const o = offer(b.offerId); return ['pending', 'accepted'].includes(b.status) && o && now() < new Date(o.cutoffAt); }
 function setStatus(b, status) { b.status = status; b.history.push({ status, at: new Date().toISOString() }); }
-function commissionOf(b) { return b.status === 'delivered' ? (b.price * DB.settings.commission) / 100 : 0; }
+function feeFor(price) { return Math.max((price * DB.settings.commission) / 100, Number(DB.settings.minFee || 0)); }
+function commissionOf(b) { return b.status === 'delivered' ? feeFor(b.price) : 0; }
+
+// ---------- التسعير المقترح ----------
+// المعاملات دي مبدئية وبتتظبط بعد أول شهر شغل (سكيمة التسعير المتغير)
+const PRICING = {
+  surge: [{ min: 80, mult: 1.3, label: 'طلب عالي جداً' }, { min: 50, mult: 1.15, label: 'طلب عالي' }],
+  minBookings: 5,
+  discount: [{ hours: 1, fill: 30, mult: 0.8 }, { hours: 3, fill: 50, mult: 0.9 }]
+};
+const roundHalf = (x) => Math.round(x * 2) / 2;
+const priceFor = (o, z) => (o.zonePrices && o.zonePrices[z] != null ? o.zonePrices[z] : o.price);
+function zoneDemand(date, zone, extraSupply = 0) {
+  const offers = DB.offers.filter((o) => o.active && o.date === date && o.zones.includes(zone));
+  const supply = offers.reduce((a, o) => a + o.capacity / o.zones.length, 0) + extraSupply;
+  const booked = DB.bookings.filter((b) => b.zone === zone && HOLDS_SLOT.includes(b.status) && offer(b.offerId)?.date === date).length;
+  return { booked, supply, pct: supply ? Math.round((booked / supply) * 100) : 0 };
+}
+function surgeFor(date, zone, extraSupply = 0) {
+  const d = zoneDemand(date, zone, extraSupply);
+  if (d.booked < PRICING.minBookings) return { mult: 1, pct: d.pct, d };
+  const t = PRICING.surge.find((x) => d.pct >= x.min);
+  return t ? { mult: t.mult, label: t.label, pct: d.pct, d } : { mult: 1, pct: d.pct, d };
+}
+function discountFor(o) {
+  const hrs = (new Date(o.cutoffAt) - now()) / 36e5;
+  const fill = Math.round((usedSlots(o.id) / o.capacity) * 100);
+  if (hrs <= 0) return null;
+  const t = PRICING.discount.find((x) => hrs < x.hours && fill < x.fill);
+  return t ? { mult: t.mult, hrs, fill } : null;
+}
+// اقتراح سعر لمنطقة على رحلة: الزيادة بتكسب الخصم
+function suggestFor(o, z) {
+  const sg = surgeFor(o.date, z);
+  let mult = sg.mult, reason = '';
+  if (mult > 1) reason = `${sg.label}: الطلب على ${z} ${num(sg.pct)}٪`;
+  else {
+    const dc = discountFor(o);
+    if (dc) { mult = dc.mult; reason = `العربية متملية ${num(dc.fill)}٪ وفاضل ${dc.hrs < 1 ? 'أقل من ساعة' : num(Math.ceil(dc.hrs)) + ' ساعات'} على القفل`; }
+    else reason = `الطلب على ${z} رجع طبيعي (${num(sg.pct)}٪)`;
+  }
+  const price = roundHalf(o.price * mult);
+  const current = priceFor(o, z);
+  if (price === current) return null;
+  if (o.dismissed && o.dismissed[`${z}|${mult}`]) return null;
+  return { zone: z, mult, price, current, reason, up: price > current };
+}
+function tripSuggestions(o) {
+  if (!isOpen(o) || o.autoPricingOff) return [];
+  return o.zones.map((z) => suggestFor(o, z)).filter(Boolean);
+}
 function trackingCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let s = 'FT-';
@@ -287,7 +343,8 @@ function renderChrome(path) {
   let items = [];
   if (s?.role === 'carrier') {
     const pending = DB.bookings.filter((b) => b.carrierId === s.id && b.status === 'pending').length;
-    items = [['/carrier', IC.road, 'رحلاتي'], ['/carrier/bookings', IC.inbox, 'الحجوزات', pending], ['/carrier/hub', IC.scan, 'الهب'], ['/carrier/account', IC.user, 'حسابي']];
+    const sugN = DB.offers.filter((o) => o.carrierId === s.id).reduce((a, o) => a + tripSuggestions(o).length, 0);
+    items = [['/carrier', IC.road, 'رحلاتي', sugN], ['/carrier/bookings', IC.inbox, 'الحجوزات', pending], ['/carrier/hub', IC.scan, 'الهب'], ['/carrier/account', IC.user, 'حسابي']];
   } else if (s?.role === 'merchant') {
     items = [['/merchant', IC.search, 'دوّر على عربية'], ['/merchant/bookings', IC.box, 'شحناتي'], ['/merchant/records', IC.doc, 'المحاضر']];
   }
@@ -326,7 +383,11 @@ function cargoBay(o) {
   </div>`;
 }
 function routeList(o, c) {
-  return `<ul class="route"><li class="hub">الهب: ${esc(c?.hubArea)}</li>${o.zones.map((z) => `<li>${esc(z)}</li>`).join('')}</ul>`;
+  const varies = o.zones.some((z) => priceFor(o, z) !== o.price);
+  return `<ul class="route"><li class="hub">الهب: ${esc(c?.hubArea)}</li>${o.zones.map((z) => {
+    const p = priceFor(o, z);
+    return `<li>${esc(z)}${varies ? ` <span class="zp ${p > o.price ? 'up' : p < o.price ? 'down' : ''}">${money(p)}</span>` : ''}</li>`;
+  }).join('')}</ul>`;
 }
 function payChips(c) {
   const ms = payMethodsOf(c);
@@ -338,7 +399,8 @@ function tripCard(o, { cta = '', footExtra = '' } = {}) {
   return `<article class="trip">
     <div class="trip-head">
       <div class="trip-when"><b>${relDay(o.date)}، ${fmtShort(o.date)}</b><span>توصيل من ${fmtTime(o.slotFrom)} لـ ${fmtTime(o.slotTo)}</span></div>
-      <div class="trip-price"><b>${money(o.price)}</b><span>للشحنة</span></div>
+      ${(() => { const ps = o.zones.map((z) => priceFor(o, z)); const mn = Math.min(...ps), mx = Math.max(...ps);
+        return `<div class="trip-price">${mn !== mx ? '<span>من</span>' : ''}<b>${money(mn)}</b><span>للشحنة</span></div>`; })()}
     </div>
     <div class="trip-body">${routeList(o, c)}${cargoBay(o)}</div>
     <div class="trip-facts">
@@ -504,10 +566,21 @@ route('/carrier', () => {
   return `<div class="page-head row-head"><div><h1>رحلاتك</h1><p class="lead">المكان اللي عرضته على عربياتك، واتملى منه قد إيه.</p></div><a class="btn amber sm" href="#/carrier/new">${IC.plus}اعرض مكان</a></div>
   ${pending ? `<div class="notice"><span>عندك ${num(pending)} ${pending === 1 ? 'حجز مستني' : 'حجوزات مستنية'} ردك</span><a class="btn sm amber" href="#/carrier/bookings">رد عليهم</a></div>` : ''}
   <div class="pulse-row"><div><b>${num(live.length)}</b><span>رحلة مفتوحة</span></div><div><b>${num(filled)}</b><span>شحنة اتحجزت</span></div></div>
+  ${(() => { const n = mine.reduce((a, o) => a + tripSuggestions(o).length, 0); return n ? `<div class="notice"><span>${IC.chart} فيه ${num(n)} ${n === 1 ? 'اقتراح سعر' : 'اقتراحات أسعار'} على رحلاتك حسب الطلب</span></div>` : ''; })()}
   ${mine.length ? mine.map((o) => {
     const closed = now() >= new Date(o.cutoffAt);
     const st = !o.active ? ['stopped', 'متوقف'] : closed ? ['closed', 'الحجز قفل'] : ['open', 'مفتوح للحجز'];
-    const extra = o.active && !closed ? `<div style="padding:0 16px 14px"><button class="btn sm danger" data-act="stop-offer" data-id="${o.id}">وقّف الحجز على الرحلة دي</button></div>` : '';
+    const sugg = tripSuggestions(o);
+    const sugPanel = sugg.length ? `<div class="suggest">
+        <div class="suggest-head">${IC.chart}<b>اقتراح تسعير</b><span>القرار ليك، والسعر الجديد بيتطبق على الحجوزات الجاية بس.</span></div>
+        ${sugg.map((x) => `<div class="suggest-row ${x.up ? 'up' : 'down'}">
+          <div class="sr-main"><b>${esc(x.zone)}</b><span>${esc(x.reason)}</span></div>
+          <div class="sr-price"><s>${money(x.current)}</s><b>${money(x.price)}</b></div>
+          <div class="sr-act"><button class="btn sm ${x.up ? 'amber' : ''}" data-act="sug-accept" data-id="${o.id}" data-zone="${esc(x.zone)}" data-price="${x.price}">وافق</button><button class="btn sm ghost" data-act="sug-reject" data-id="${o.id}" data-zone="${esc(x.zone)}" data-mult="${x.mult}">ارفض</button></div>
+        </div>`).join('')}
+        ${sugg.length > 1 ? `<button class="link-btn" data-act="sug-accept-all" data-id="${o.id}">وافق على الكل</button>` : ''}
+      </div>` : '';
+    const extra = o.active && !closed ? `${sugPanel}<div class="btn-row" style="padding:0 16px 14px;margin:0"><button class="btn sm ghost" data-act="toggle-sugg" data-id="${o.id}">${o.autoPricingOff ? 'شغّل اقتراحات الأسعار' : 'وقّف اقتراحات الأسعار'}</button><button class="btn sm danger" data-act="stop-offer" data-id="${o.id}">وقّف الحجز على الرحلة دي</button></div>` : '';
     return tripCard(o, { cta: `<span class="status ${st[0]}">${st[1]}</span>`, footExtra: extra });
   }).join('') : emptyState('لسه ما عرضتش مكان', 'اعرض المكان الفاضي في عربية طالعة، والتجار يحجزوا فيه.', '<a class="btn amber" href="#/carrier/new">اعرض مكان فاضي</a>')}`;
 });
@@ -536,6 +609,7 @@ route('/carrier/new', () => {
       <div class="field"><label for="o-w">أقصى وزن للشحنة (كجم)</label><input id="o-w" type="number" name="maxWeight" required min="0.5" step="0.5" value="5"></div>
       <div class="field"><label for="o-ret">سعر المرتجع (ج)</label><input id="o-ret" type="number" name="returnFee" required min="0" value="25"></div>
     </div>
+    <div id="price-suggest" class="suggest form-suggest" hidden></div>
     <button class="btn amber block" style="margin-top:20px">انشر الرحلة</button>
   </form>`;
 });
@@ -819,7 +893,7 @@ route('/merchant/book/:id', (id) => {
     <div class="chips wrap">${methods.map((k, i) => `<label class="chip"><input type="radio" name="payMethod" value="${k}" ${i === 0 ? 'checked' : ''}><span>${PAY[k]}${c.payments[k].fee ? ` (+${num(c.payments[k].fee)}٪)` : ''}</span></label>`).join('')}</div>
     <div class="hint">دي الطرق اللي ${esc(c?.name)} بتحصّل بيها. الرسوم بتتخصم من مبلغ التحصيل.</div>
     <div class="terms">التعاقد على الشحنة بينك وبين ${esc(c?.name)} مباشرة. فلوس التحصيل بتتحوّل لك منهم خلال ${num(c?.remitDays)} أيام عن طريق ${(c?.remitVia || []).map((k) => REMIT[k]).join(' أو ') || 'الاتفاق'}. التعويض لحد ${money(c?.compCap)} لو الشحنة ضاعت أو اتكسرت.</div>
-    <div class="summary"><div><b>${money(o.price)}</b><span>سعر الشحن، والمرتجع ${money(o.returnFee)}</span></div>
+    <div class="summary"><div><b id="sum-price">${money(priceFor(o, o.zones[0]))}</b><span>سعر الشحن، والمرتجع ${money(o.returnFee)}</span></div>
       <div class="summary-actions"><button class="btn ghost-light sm" name="next" value="more">احجز وضيف تانية</button><button class="btn amber" name="next" value="done">أكّد الحجز</button></div></div>
   </form>`;
 });
@@ -1020,7 +1094,8 @@ route('/admin', () => {
     <div class="kpi"><b>${closedOut ? num(success) + '٪' : '—'}</b><span>تسليم ناجح</span></div>
   </div>
   <form class="panel inline-form" data-form="settings" style="margin-top:12px">
-    <div class="field"><label for="a-comm">نسبة العمولة على الشحنة المتسلّمة ٪</label><input id="a-comm" name="commission" type="number" min="0" max="50" step="0.5" value="${DB.settings.commission}"></div>
+    <div class="field"><label for="a-comm">العمولة على الشحنة المتسلّمة ٪</label><input id="a-comm" name="commission" type="number" min="0" max="50" step="0.5" value="${DB.settings.commission}"></div>
+    <div class="field"><label for="a-min">بحد أدنى (ج)</label><input id="a-min" name="minFee" type="number" min="0" step="0.5" value="${DB.settings.minFee}"></div>
     <button class="btn">احفظ النسبة</button>
   </form>
   <h2>حسب شركة الشحن</h2>
@@ -1051,6 +1126,23 @@ document.addEventListener('click', (e) => {
   if (act === 'step') {
     const inp = document.getElementById(el.dataset.target);
     inp.value = Math.max(Number(inp.min || 0), Math.min(Number(inp.max || 9999), Number(inp.value || 0) + Number(el.dataset.d)));
+    updateOfferSuggest();
+    return;
+  }
+  if (act === 'sug-accept' || act === 'sug-accept-all' || act === 'sug-reject') {
+    const o = offer(el.dataset.id);
+    if (!o || s?.role !== 'carrier' || o.carrierId !== s.id) return;
+    o.zonePrices = o.zonePrices || {}; o.dismissed = o.dismissed || {}; o.priceLog = o.priceLog || [];
+    const apply = (z, price) => { o.zonePrices[z] = price; o.priceLog.push({ zone: z, price, at: new Date().toISOString() }); };
+    if (act === 'sug-accept') { apply(el.dataset.zone, Number(el.dataset.price)); toast(`سعر ${el.dataset.zone} بقى ${money(el.dataset.price)}`); }
+    else if (act === 'sug-accept-all') { tripSuggestions(o).forEach((x) => apply(x.zone, x.price)); toast('الأسعار المقترحة اتطبقت'); }
+    else { o.dismissed[`${el.dataset.zone}|${el.dataset.mult}`] = true; toast('رفضت الاقتراح، والسعر زي ما هو'); }
+    save(); render(true);
+    return;
+  }
+  if (act === 'toggle-sugg') {
+    const o = offer(el.dataset.id);
+    if (o && s?.role === 'carrier' && o.carrierId === s.id) { o.autoPricingOff = !o.autoPricingOff; save(); toast(o.autoPricingOff ? 'وقفنا اقتراحات الأسعار على الرحلة دي' : 'اقتراحات الأسعار رجعت'); render(true); }
     return;
   }
   if (act === 'stop-offer') {
@@ -1131,7 +1223,29 @@ document.addEventListener('click', (e) => {
   }
 });
 
+function updateOfferSuggest() {
+  const f = document.querySelector('form[data-form="offer"]');
+  const box = document.getElementById('price-suggest');
+  if (!f || !box) return;
+  const fd = new FormData(f);
+  const zones = fd.getAll('zones'), date = fd.get('date'), base = Number(fd.get('price') || 0), cap = Number(fd.get('capacity') || 0);
+  if (!zones.length || !date || !base) { box.hidden = true; return; }
+  const extra = cap / zones.length;
+  const rows = zones.map((z) => ({ z, sg: surgeFor(date, z, extra) }));
+  const hot = rows.filter((r) => r.sg.mult !== 1);
+  const keep = box.querySelector('input[name=useSuggest]');
+  const checked = keep ? keep.checked : true;
+  box.hidden = false;
+  box.innerHTML = `<div class="suggest-head">${IC.chart}<b>الطلب على المناطق دي يوم ${relDay(date)}</b><span>${hot.length ? 'فيه مناطق عليها طلب عالي، ودي أسعار مقترحة ليها.' : 'الطلب طبيعي، السعر اللي حاطه مناسب.'}</span></div>
+    ${rows.map(({ z, sg }) => `<div class="suggest-row ${sg.mult > 1 ? 'up' : ''}">
+      <div class="sr-main"><b>${esc(z)}</b><span>الطلب ${num(sg.pct)}٪ (${num(sg.d.booked)} حجز)${sg.mult > 1 ? `، ${sg.label}` : ''}</span></div>
+      <div class="sr-price">${sg.mult > 1 ? `<s>${money(base)}</s><b>${money(roundHalf(base * sg.mult))}</b>` : `<b>${money(base)}</b>`}</div>
+    </div>`).join('')}
+    ${hot.length ? `<label class="check-inline"><input type="checkbox" name="useSuggest" ${checked ? 'checked' : ''}> طبّق الأسعار المقترحة على المناطق اللي عليها طلب</label>` : ''}`;
+}
+
 document.addEventListener('input', (e) => {
+  if (e.target.closest('form[data-form="offer"]') && e.target.name !== 'useSuggest') updateOfferSuggest();
   if (e.target.dataset?.act !== 'cash-input') return;
   const due = Number(e.target.dataset.due || 0), got = Number(e.target.value || 0);
   const h = document.getElementById('x-short');
@@ -1139,6 +1253,13 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('change', (e) => {
+  if (e.target.closest('form[data-form="offer"]') && e.target.name !== 'useSuggest') updateOfferSuggest();
+  const bf = e.target.closest('form[data-form="book"]');
+  if (bf && e.target.name === 'zone') {
+    const o = offer(bf.dataset.offer); const el = document.getElementById('sum-price');
+    if (o && el) el.textContent = money(priceFor(o, e.target.value));
+    return;
+  }
   const f = e.target.closest('form[data-form="filter"]');
   if (!f) return;
   const fd = new FormData(f);
@@ -1192,7 +1313,13 @@ document.addEventListener('submit', (e) => {
     const cutoffAt = new Date(v.cutoff);
     if (cutoffAt <= now()) { toast('آخر معاد للحجز لازم يكون لسه ما جاش'); return; }
     if (cutoffAt > new Date(v.date + 'T' + v.slotFrom)) { toast('آخر معاد للحجز لازم يكون قبل بداية التوصيل'); return; }
+    const zonePrices = {};
+    if (v.useSuggest === 'on') {
+      const extra = Number(v.capacity) / zones.length;
+      zones.forEach((z) => { const sg = surgeFor(v.date, z, extra); if (sg.mult !== 1) zonePrices[z] = roundHalf(Number(v.price) * sg.mult); });
+    }
     DB.offers.push({
+      zonePrices,
       id: uid('off'), carrierId: s.id, date: v.date, zones, slotFrom: v.slotFrom, slotTo: v.slotTo,
       capacity: Number(v.capacity), price: Number(v.price), cutoffAt: cutoffAt.toISOString(),
       maxWeight: Number(v.maxWeight), returnFee: Number(v.returnFee), active: true, createdAt: new Date().toISOString()
@@ -1216,7 +1343,8 @@ document.addEventListener('submit', (e) => {
     DB.bookings.push({
       id: uid('bk'), code: trackingCode(), ref, offerId: o.id, carrierId: o.carrierId, merchantId: s.id,
       recipient: v.recipient.trim(), phone: v.phone.trim(), zone: v.zone, address: v.address.trim(),
-      cod, payMethod, weight: Number(v.weight), desc: v.desc.trim(), price: o.price,
+      cod, payMethod, weight: Number(v.weight), desc: v.desc.trim(), price: priceFor(o, v.zone), basePrice: o.price,
+      demandAtBooking: zoneDemand(o.date, v.zone).pct,
       status: 'pending', history: [{ status: 'pending', at: new Date().toISOString() }], createdAt: new Date().toISOString()
     });
     save();
@@ -1282,7 +1410,7 @@ document.addEventListener('submit', (e) => {
     return;
   }
 
-  if (kind === 'settings') { DB.settings.commission = Number(v.commission); save(); toast('النسبة اتحفظت'); render(true); }
+  if (kind === 'settings') { DB.settings.commission = Number(v.commission); DB.settings.minFee = Number(v.minFee); save(); toast('العمولة اتحفظت'); render(true); }
 });
 
 render();

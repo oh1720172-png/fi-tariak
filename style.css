@@ -546,3 +546,27 @@ canvas.sig { width: 100%; height: 130px; background: #FAFBFC; border-radius: 10p
   .rd-parties > div { padding: 8px 10px; }
   .rd-qr { width: 70px; height: 70px; }
 }
+
+/* ===== اقتراحات التسعير ===== */
+.suggest { margin: 0 16px 14px; border: 1.5px solid var(--amber); background: #FFFBEB; border-radius: var(--r-md); padding: 12px; display: grid; gap: 8px; }
+.form-suggest { margin: 16px 0 0; }
+.suggest-head { display: grid; grid-template-columns: 22px 1fr; column-gap: 8px; align-items: center; }
+.suggest-head svg { width: 20px; height: 20px; color: #8A6500; grid-row: span 2; }
+.suggest-head b { font-family: var(--display); font-size: 15px; }
+.suggest-head span { font-size: 13px; color: var(--muted); grid-column: 2; }
+.suggest-row { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; align-items: center; background: var(--surface); border-radius: 10px; padding: 10px 12px; }
+.sr-main b { display: block; font-size: 15px; }
+.sr-main span { font-size: 13px; color: var(--muted); }
+.sr-price { text-align: left; white-space: nowrap; }
+.sr-price s { color: var(--muted); font-size: 13px; margin-inline-end: 6px; }
+.sr-price b { font-family: var(--display); font-size: 18px; color: var(--navy); }
+.suggest-row.up .sr-price b { color: var(--go); }
+.suggest-row.down .sr-price b { color: var(--stop); }
+.sr-act { grid-column: 1 / -1; display: flex; gap: 8px; }
+.check-inline { display: flex; gap: 8px; align-items: center; font-size: 14px; font-weight: 500; }
+.check-inline input { width: 20px; height: 20px; min-height: 0; }
+.zp { font-family: var(--display); font-size: 13px; color: var(--muted); margin-inline-start: 6px; }
+.zp.up { color: var(--go); }
+.zp.down { color: var(--stop); }
+.trip-price > span:first-child { display: inline; margin-inline-end: 4px; }
+.inline-form { flex-wrap: wrap; }
